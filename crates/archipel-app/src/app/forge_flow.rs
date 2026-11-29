@@ -106,6 +106,8 @@ pub struct PullRequestOutcome {
     pub result: Result<PullRequestRef, String>,
     /// Linking it to the other pull requests failed.
     pub link_error: Option<String>,
+    /// Assigning it failed, or the forge did not keep everyone asked.
+    pub assign_error: Option<String>,
 }
 
 /// The open pull requests of one repo.
@@ -446,6 +448,34 @@ fn plan_target(
         needs_push,
         selected: problem.is_none(),
         problem,
+    }
+}
+
+/// Assigns the just opened pull request `number` of `repo` to `assignees`
+/// (none: nothing to do). Returns what went wrong: the error, or the
+/// logins the forge did not keep.
+fn assign_created(
+    forge: &ForgePorts,
+    repo: &ForgeRepo,
+    number: u64,
+    assignees: &[String],
+) -> Option<String> {
+    if assignees.is_empty() {
+        return None;
+    }
+    match forge
+        .pull_request_writer
+        .set_pull_request_assignees(repo, number, assignees)
+    {
+        Ok(kept) => {
+            let dropped: Vec<&str> = assignees
+                .iter()
+                .filter(|a| !kept.contains(a))
+                .map(String::as_str)
+                .collect();
+            (!dropped.is_empty()).then(|| format!("{} not kept by the forge", dropped.join(", ")))
+        }
+        Err(e) => Some(e.to_string()),
     }
 }
 
@@ -886,7 +916,9 @@ impl App {
 
     /// Opens one pull request per selected repo of `plan` (pushing the
     /// branch first when needed), into `target` or each repo's suggested
-    /// target. With several, each description links to all of them.
+    /// target. With several, each description links to all of them. Each
+    /// opened pull request is then assigned to `assignees` (none: left
+    /// unassigned); a failed assignment does not fail the pull request.
     pub async fn create_pull_requests(
         &self,
         plan: &PullRequestPlan,
@@ -894,6 +926,7 @@ impl App {
         description: &str,
         target: Option<&str>,
         draft: bool,
+        assignees: &[String],
     ) -> Result<Vec<PullRequestOutcome>, AppError> {
         let title = title.trim();
         if title.is_empty() {
@@ -919,6 +952,7 @@ impl App {
             let git = self.services.git.clone();
             let forge = self.services.forge.clone();
             let (path, remote, needs_push) = (t.path.clone(), t.remote.clone(), t.needs_push);
+            let assignees = assignees.to_vec();
             let spec = OpSpec::new(
                 Some(t.repo),
                 OpClass::Network,
@@ -937,25 +971,27 @@ impl App {
                 let created = forge
                     .pull_request_writer
                     .create_pull_request(&repo, &draft)?;
-                Ok((repo, created))
+                let assign_error = assign_created(&forge, &repo, created.number, &assignees);
+                Ok((repo, created, assign_error))
             });
             jobs.push((t.repo, t.name.clone(), handle));
         }
         let mut outcomes = Vec::new();
         let mut created: Vec<(RepoId, ForgeRepo, PullRequestRef)> = Vec::new();
         for (repo, name, handle) in jobs {
-            let result = match handle.wait().await {
-                Ok((forge_repo, pr)) => {
+            let (result, assign_error) = match handle.wait().await {
+                Ok((forge_repo, pr, assign_error)) => {
                     created.push((repo, forge_repo, pr.clone()));
-                    Ok(pr)
+                    (Ok(pr), assign_error)
                 }
-                Err(e) => Err(e.to_string()),
+                Err(e) => (Err(e.to_string()), None),
             };
             outcomes.push(PullRequestOutcome {
                 repo,
                 name,
                 result,
                 link_error: None,
+                assign_error,
             });
         }
         if created.len() > 1 {

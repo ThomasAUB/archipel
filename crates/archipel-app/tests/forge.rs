@@ -751,7 +751,7 @@ fn pull_requests_across_repos_are_linked() {
     let app = e.app.clone();
     let outcomes =
         e.rt.block_on(async move {
-            app.create_pull_requests(&plan, " Add x ", "Why.", None, true)
+            app.create_pull_requests(&plan, " Add x ", "Why.", None, true, &[])
                 .await
         })
         .unwrap();
@@ -1097,7 +1097,7 @@ fn ci_registered_after_a_pull_request_is_opened_shows() {
     let app = e.app.clone();
     let outcomes =
         e.rt.block_on(async move {
-            app.create_pull_requests(&plan, "Add x", "", None, false)
+            app.create_pull_requests(&plan, "Add x", "", None, false, &[])
                 .await
         })
         .unwrap();
@@ -1515,4 +1515,69 @@ fn pull_request_assignees_are_listed_and_replaced() {
         .unwrap();
     assert!(kept.is_empty());
     assert!(listed_pr(&e).2.assignees.is_empty());
+}
+
+#[test]
+fn pull_requests_are_assigned_when_opened() {
+    let e = env();
+    sign_in(&e);
+    e.forge.with_issue_choices(
+        "acme/r3",
+        IssueChoices {
+            labels: Vec::new(),
+            assignees: vec!["ann".into(), "bob".into()],
+        },
+    );
+    let extra = e.dir.path().join("r3");
+    std::fs::create_dir_all(&extra).unwrap();
+    let extra = RepoPath::new(extra);
+    e.git.with_repo(&extra, |r| {
+        r.summary.head = HeadState::Branch("feat/x".into());
+        r.remotes = vec![RemoteInfo {
+            name: "origin".into(),
+            url: "git@github.com:acme/r3.git".into(),
+        }];
+    });
+    e.app.add_repos(std::slice::from_ref(&extra)).unwrap();
+    wait_until("r3 loaded", || {
+        e.app
+            .rows()
+            .iter()
+            .any(|r| r.id == extra.id() && r.summary().is_some())
+    });
+    let app = e.app.clone();
+    let ids = [extra.id()];
+    let plan =
+        e.rt.block_on(async move { app.prepare_pull_requests(&ids).await })
+            .unwrap();
+    // A login the repo cannot be assigned to is dropped and said so; the
+    // pull request is still opened.
+    let app = e.app.clone();
+    let outcomes =
+        e.rt.block_on(async move {
+            app.create_pull_requests(
+                &plan,
+                "Add x",
+                "",
+                None,
+                false,
+                &["bob".into(), "eve".into()],
+            )
+            .await
+        })
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    let number = outcomes[0].result.as_ref().unwrap().number;
+    let warning = outcomes[0].assign_error.as_deref().unwrap();
+    assert!(
+        warning.contains("eve") && !warning.contains("bob"),
+        "{warning}"
+    );
+    let app = e.app.clone();
+    let listed =
+        e.rt.block_on(async move { app.open_pull_requests(&ids).await })
+            .unwrap();
+    let prs = listed[0].result.clone().unwrap();
+    let pr = prs.iter().find(|pr| pr.number == number).unwrap();
+    assert_eq!(pr.assignees, ["bob"]);
 }
