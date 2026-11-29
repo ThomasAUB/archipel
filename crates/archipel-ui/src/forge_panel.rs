@@ -114,6 +114,8 @@ pub struct ForgePanel {
     description: Entity<TextareaState>,
     target: Entity<InputState>,
     draft: bool,
+    /// Who the new pull requests are assigned to.
+    pr_assignees: Vec<String>,
     // Open issues.
     issues: Vec<RepoIssues>,
     close_reason: CloseReason,
@@ -234,6 +236,7 @@ impl ForgePanel {
             assigning: None,
             assign_picks: Vec::new(),
             assignable: HashMap::new(),
+            pr_assignees: Vec::new(),
             plan: None,
             title,
             description,
@@ -773,6 +776,7 @@ impl ForgePanel {
 
     fn prepare(&mut self, ids: Vec<RepoId>, window: &mut Window, cx: &mut Context<Self>) {
         self.plan = None;
+        self.pr_assignees.clear();
         let core = self.core.clone();
         self.run(
             async move { core.prepare_pull_requests(&ids).await },
@@ -785,11 +789,103 @@ impl ForgePanel {
                     p.title.update(cx, |t, cx| t.set_value(title, window, cx));
                     p.target.update(cx, |t, cx| t.set_value(target, window, cx));
                     p.title.update(cx, |t, cx| t.focus(window, cx));
+                    p.read_assignable(&plan, window, cx);
                     p.plan = Some(plan);
                 }
                 Err(e) => p.error = Some(e.to_string()),
             },
         );
+    }
+
+    /// Reads, once per repo, who the pull requests of the usable targets of
+    /// `plan` can be assigned to.
+    fn read_assignable(
+        &mut self,
+        plan: &PullRequestPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for t in plan.targets.iter().filter(|t| t.problem.is_none()) {
+            let (repo, Some(forge)) = (t.repo, t.forge.clone()) else {
+                continue;
+            };
+            if self.assignable.contains_key(&repo) {
+                continue;
+            }
+            let core = self.core.clone();
+            self.run(
+                async move { core.assignable_users(repo, &forge).await },
+                window,
+                cx,
+                move |p, result, _, _| {
+                    p.assignable.insert(repo, result.map_err(|e| e.to_string()));
+                },
+            );
+        }
+    }
+
+    /// The assignee chips of the new pull requests: everyone the selected
+    /// repos' pull requests can be assigned to, and a note on what could
+    /// not be read.
+    fn new_pr_assignees(
+        &self,
+        plan: &PullRequestPlan,
+        cx: &mut Context<Self>,
+    ) -> (Vec<gpui_kit::AnyElement>, Option<(String, T)>) {
+        let mut users: Vec<String> = Vec::new();
+        let (mut reading, mut errors) = (false, Vec::new());
+        for t in plan.selected().filter(|t| t.problem.is_none()) {
+            match self.assignable.get(&t.repo) {
+                None => reading = true,
+                Some(Err(e)) => errors.push(format!("{}: {e}", t.name)),
+                Some(Ok(list)) => {
+                    for login in list {
+                        if !users.contains(login) {
+                            users.push(login.clone());
+                        }
+                    }
+                }
+            }
+        }
+        users.sort_by_key(|l| l.to_lowercase());
+        for login in &self.pr_assignees {
+            if !users.contains(login) {
+                users.push(login.clone());
+            }
+        }
+        let note = if !errors.is_empty() {
+            Some((errors.join(" · "), T::StatusError))
+        } else if reading {
+            Some(("Reading who can be assigned…".to_owned(), T::FgSubtle))
+        } else if users.is_empty() {
+            Some((
+                "No one to choose from: listing who can be assigned needs write access to \
+                 the repository"
+                    .to_owned(),
+                T::FgSubtle,
+            ))
+        } else {
+            None
+        };
+        let chips = users
+            .into_iter()
+            .enumerate()
+            .map(|(i, login)| {
+                let on = self.pr_assignees.contains(&login);
+                chip(
+                    SharedString::from(format!("f-pr-assignee-{i}")),
+                    login.clone(),
+                    on,
+                    cx,
+                )
+                .on_click(cx.listener(move |p, _, _, cx| {
+                    toggle(&mut p.pr_assignees, &login);
+                    cx.notify();
+                }))
+                .into_any_element()
+            })
+            .collect();
+        (chips, note)
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -800,12 +896,20 @@ impl ForgePanel {
         let description = self.description.read(cx).value().to_string();
         let target = self.target.read(cx).value().trim().to_owned();
         let draft = self.draft;
+        let assignees = self.pr_assignees.clone();
         let core = self.core.clone();
         self.run(
             async move {
                 let target = (!target.is_empty()).then_some(target);
-                core.create_pull_requests(&plan, &title, &description, target.as_deref(), draft)
-                    .await
+                core.create_pull_requests(
+                    &plan,
+                    &title,
+                    &description,
+                    target.as_deref(),
+                    draft,
+                    &assignees,
+                )
+                .await
             },
             window,
             cx,
@@ -830,7 +934,11 @@ impl ForgePanel {
                                 let link = o
                                     .link_error
                                     .map_or_else(String::new, |e| format!(" (not linked: {e})"));
-                                let text = format!("{}: #{} {}{link}", o.name, pr.number, pr.url);
+                                let assign = o
+                                    .assign_error
+                                    .map_or_else(String::new, |e| format!(" (not assigned: {e})"));
+                                let text =
+                                    format!("{}: #{} {}{link}{assign}", o.name, pr.number, pr.url);
                                 (text, Some(pr.url), false)
                             }
                             Err(e) => (format!("{}: {e}", o.name), None, true),
@@ -1563,6 +1671,7 @@ impl ForgePanel {
         };
         let mismatch = plan.branch_mismatch();
         let count = plan.selected().count();
+        let (assignees, note) = self.new_pr_assignees(plan, cx);
         let rows = plan.targets.iter().enumerate().map(|(i, t)| {
             let id = t.repo;
             let selected = t.selected && t.problem.is_none();
@@ -1623,6 +1732,17 @@ impl ForgePanel {
             .child(Input::new(&self.title))
             .child(Textarea::new(&self.description))
             .child(Input::new(&self.target))
+            .child(section("ASSIGNEES (click to pick or drop)", cx))
+            .when(!assignees.is_empty(), |d| {
+                d.child(div().flex().flex_wrap().gap_1().children(assignees))
+            })
+            .children(note.map(|(note, tone)| {
+                div()
+                    .px_2()
+                    .text_xs()
+                    .text_color(color(cx, tone))
+                    .child(note)
+            }))
             .child(
                 div()
                     .flex()
