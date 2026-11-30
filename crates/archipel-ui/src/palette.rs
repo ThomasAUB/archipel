@@ -10,8 +10,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Div, EventEmitter, KeyDownEvent, SharedString, Stateful, Subscription, Window, div,
-    px, svg,
+    Context, Div, EventEmitter, Hsla, KeyDownEvent, SharedString, Stateful, Subscription, Window,
+    div, px, svg,
 };
 
 use crate::theme::{color, radius};
@@ -26,6 +26,8 @@ pub struct PaletteItem {
     pub label: String,
     /// Secondary text (shortcut, path…).
     pub detail: String,
+    /// Color of a small square before the label (a project's accent).
+    pub accent: Option<Hsla>,
 }
 
 /// What the palette reports to its owner.
@@ -187,6 +189,15 @@ impl Palette {
             )
     }
 
+    /// The square of an item's accent color; empty (keeping its slot) without one.
+    fn accent_square(accent: Option<Hsla>) -> Div {
+        div()
+            .flex_none()
+            .size(px(10.0))
+            .rounded(px(2.0))
+            .when_some(accent, Styled::bg)
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let count = self.matches(cx).len();
         match event.keystroke.key.as_str() {
@@ -213,6 +224,8 @@ impl Render for Palette {
         // Every row keeps the slot of the remove button when any item has
         // one, so the details stay aligned.
         let with_remove = !self.removable.is_empty();
+        // Likewise for the accent square, so the labels stay aligned.
+        let with_accent = self.items.iter().any(|i| i.accent.is_some());
         let rows = matches
             .into_iter()
             .enumerate()
@@ -244,8 +257,11 @@ impl Render for Palette {
                 .child(
                     div()
                         .flex_none()
-                        .text_color(color(cx, T::FgDefault))
-                        .child(item.label),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(with_accent, |d| d.child(Self::accent_square(item.accent)))
+                        .child(div().text_color(color(cx, T::FgDefault)).child(item.label)),
                 )
                 .child(
                     div()

@@ -258,6 +258,7 @@ impl Workspace {
                     detail = format!("missing · {detail}");
                 }
                 PaletteItem {
+                    accent: None,
                     id: w.id.0.to_string(),
                     label: format!("{glyph} {} · {}", w.name, w.label),
                     detail,

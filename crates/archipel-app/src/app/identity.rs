@@ -203,6 +203,33 @@ impl App {
         ProjectIcon::parse(&icon, folder.as_deref())
     }
 
+    /// Accent color of any known project (switcher): personal choice, else
+    /// the team color of its project file, else the automatic one.
+    #[must_use]
+    pub fn project_accent(&self, id: &ProjectId) -> archipel_theme::Color {
+        if self.project().is_some_and(|(open, _)| &open == id)
+            && let Some(identity) = self.identity()
+        {
+            return identity.accent;
+        }
+        let parse =
+            |hex: Option<String>| hex.and_then(|h| archipel_theme::Color::from_hex(&h).ok());
+        let personal = self.services.ui_state.load_ui_state(id).ok().flatten();
+        parse(personal.and_then(|u| u.accent))
+            .or_else(|| {
+                let entry = self
+                    .services
+                    .registry
+                    .list_projects()
+                    .ok()?
+                    .into_iter()
+                    .find(|e| &e.id == id)?;
+                let def = self.services.projects.load(&entry.location).ok()?;
+                parse(def.settings.accent)
+            })
+            .unwrap_or_else(|| archipel_theme::accent_for_key(&id.0))
+    }
+
     /// How the open project's window is recognized (spec §2): the color
     /// and icon of the project definition (a legacy personal choice wins),
     /// else automatic.
