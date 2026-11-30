@@ -31,6 +31,7 @@ mod auto_fetch;
 mod auto_merge;
 mod categories;
 mod clone;
+mod commit_style;
 mod create;
 mod dispatch;
 mod forecast;

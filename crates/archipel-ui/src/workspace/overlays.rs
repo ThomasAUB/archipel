@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use archipel_app::Command;
 use archipel_app::forge::pick_remote;
 use archipel_model::ports::{MergeToolInfo, RemoteInfo};
-use archipel_model::project::ProjectLocation;
+use archipel_model::project::{ConventionalCommits, ProjectLocation};
 use archipel_model::settings::MergeToolChoice;
 use archipel_model::{ProjectId, RepoId};
 use gpui_kit::prelude::*;
@@ -34,6 +34,10 @@ pub(super) enum PaletteKind {
     Color,
     BackgroundTint,
     Icon,
+    /// When the Conventional Commits helper shows (spec §5).
+    ConventionalCommits,
+    /// The Conventional Commits types offered.
+    ConventionalTypes,
     /// The category of these repos.
     Category(Vec<RepoId>),
     /// A new name for this category.
@@ -267,6 +271,56 @@ impl Workspace {
                 Vec::new(),
                 true,
             ),
+            PaletteKind::ConventionalCommits => {
+                let current = self
+                    .core
+                    .project()
+                    .map(|(_, def)| def.settings.conventional_commits)
+                    .unwrap_or_default();
+                let items = [
+                    (
+                        ConventionalCommits::Auto,
+                        "auto",
+                        "Auto",
+                        "in repos whose recent commits follow the convention",
+                    ),
+                    (ConventionalCommits::On, "on", "On", "in every repo"),
+                    (ConventionalCommits::Off, "off", "Off", "never"),
+                ]
+                .into_iter()
+                .map(|(mode, id, label, detail)| PaletteItem {
+                    accent: None,
+                    id: id.to_owned(),
+                    label: label.to_owned(),
+                    detail: format!(
+                        "{}{detail}",
+                        if mode == current { "current · " } else { "" }
+                    ),
+                })
+                .collect();
+                return self.show_palette(
+                    kind,
+                    "Conventional Commits helper (type chips, scopes, lint) in the commit box",
+                    items,
+                    false,
+                    window,
+                    cx,
+                );
+            }
+            PaletteKind::ConventionalTypes => {
+                let current = self
+                    .core
+                    .project()
+                    .map(|(_, def)| def.settings.conventional_types.join(", "))
+                    .unwrap_or_default();
+                let defaults = archipel_app::message::DEFAULT_TYPES.join(", ");
+                let title = format!("Conventional Commits types (empty: {defaults})");
+                self.show_palette(kind, title, Vec::new(), true, window, cx);
+                if let Some((Overlay::Palette(palette), _)) = &self.overlay {
+                    palette.update(cx, |p, cx| p.set_query(current, window, cx));
+                }
+                return;
+            }
             PaletteKind::Worktrees(of) => (
                 "Switch worktree (repo · branch · folder)",
                 self.worktree_items(*of),
@@ -527,6 +581,19 @@ impl Workspace {
                 self.dispatch(Command::SetBackgroundTint(Some(value)), cx);
             }
             PaletteKind::Icon => self.dispatch(Command::SetIcon(Some(value)), cx),
+            PaletteKind::ConventionalCommits => {
+                let mode = match value.as_str() {
+                    "on" => ConventionalCommits::On,
+                    "off" => ConventionalCommits::Off,
+                    _ => ConventionalCommits::Auto,
+                };
+                self.dispatch(Command::SetConventionalCommits(mode), cx);
+                self.refresh_conventional(cx);
+            }
+            PaletteKind::ConventionalTypes => {
+                self.dispatch(Command::SetConventionalTypes(Some(value)), cx);
+                self.refresh_conventional(cx);
+            }
             PaletteKind::Category(ids) => {
                 let category = Some(value).filter(|v| !v.is_empty());
                 self.dispatch(Command::SetCategory(ids, category), cx);
@@ -587,6 +654,17 @@ impl Workspace {
                     self.dispatch(Command::SetRemoteUrl { repo, remote, url }, cx);
                 }
             }
+        }
+    }
+
+    /// Makes the open commit boxes take the project's Conventional Commits
+    /// settings again (they otherwise do when their repo refreshes).
+    fn refresh_conventional(&mut self, cx: &mut Context<Self>) {
+        for view in self.repo_views.values() {
+            view.update(cx, crate::conventional::refresh);
+        }
+        if let Some((pane, _)) = &self.quick_edit {
+            pane.update(cx, crate::conventional::refresh);
         }
     }
 

@@ -510,6 +510,32 @@ fn identity_is_automatic_then_saved_in_the_project() {
 }
 
 #[test]
+fn conventional_commits_settings_are_saved_in_the_project() {
+    use archipel_model::project::ConventionalCommits;
+    let e = env(&[]);
+    open_fresh(&e);
+    let settings = || e.app.project().unwrap().1.settings;
+    assert_eq!(settings().conventional_commits, ConventionalCommits::Auto);
+    e.app
+        .dispatch(Command::SetConventionalCommits(ConventionalCommits::On))
+        .unwrap();
+    assert_eq!(settings().conventional_commits, ConventionalCommits::On);
+
+    e.app
+        .dispatch(Command::SetConventionalTypes(Some("feat, fix deps".into())))
+        .unwrap();
+    assert_eq!(settings().conventional_types, vec!["feat", "fix", "deps"]);
+    assert!(
+        e.app
+            .dispatch(Command::SetConventionalTypes(Some("feat:".into())))
+            .is_err()
+    );
+    assert_eq!(settings().conventional_types, vec!["feat", "fix", "deps"]);
+    e.app.dispatch(Command::SetConventionalTypes(None)).unwrap();
+    assert!(settings().conventional_types.is_empty());
+}
+
+#[test]
 fn image_icon_is_stored_relative_to_the_project_file() {
     let e = env(&[]);
     open_fresh(&e);

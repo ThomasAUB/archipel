@@ -183,6 +183,8 @@ impl App {
             Command::SetAccent(accent) => self.set_accent(accent)?,
             Command::SetBackgroundTint(tint) => self.set_background_tint(tint)?,
             Command::SetIcon(icon) => self.set_icon(icon)?,
+            Command::SetConventionalCommits(mode) => self.set_conventional_commits(mode)?,
+            Command::SetConventionalTypes(types) => self.set_conventional_types(types)?,
             Command::ToggleWorktrees(repo) => self.toggle_worktrees(repo),
             Command::AddWorktree {
                 repo,
