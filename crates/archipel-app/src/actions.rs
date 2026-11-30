@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use archipel_model::project::ConventionalCommits;
 use archipel_model::ui_state::Focus;
 use archipel_model::worktree::{SetView, WorktreeAddRequest};
 use archipel_model::{RepoId, RepoPath};
@@ -140,6 +141,13 @@ pub enum Command {
     /// Project icon (`None`: none), saved in the project definition: an
     /// emoji, or an image file (kept relative to the project's folder).
     SetIcon(Option<String>),
+    /// When the staging panel's Conventional Commits helper shows, saved
+    /// in the project definition (spec §5).
+    SetConventionalCommits(ConventionalCommits),
+    /// The Conventional Commits types offered, typed by the user (comma or
+    /// space separated; `None` or blank: the default list), saved in the
+    /// project definition.
+    SetConventionalTypes(Option<String>),
     /// List or unlist the linked worktrees of a repo under it (spec §10).
     ToggleWorktrees(RepoId),
     /// Create a worktree of a repo (any row of it), then copy its local
@@ -539,6 +547,16 @@ impl ActionRegistry {
         r.register(ui(
             "project.set_icon_image",
             "Set the project icon from an image…",
+            with_project,
+        ));
+        r.register(ui(
+            "project.conventional_commits",
+            "Set the Conventional Commits helper…",
+            with_project,
+        ));
+        r.register(ui(
+            "project.conventional_types",
+            "Set the Conventional Commits types…",
             with_project,
         ));
         r.register(Arc::new(SimpleAction::new(

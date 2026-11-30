@@ -136,6 +136,34 @@ pub fn conventional_types(settings: &ProjectSettings) -> Vec<String> {
     }
 }
 
+/// Parses the Conventional Commits types typed by the user: words split on
+/// commas or spaces, duplicates dropped, in order. Empty: the default list.
+///
+/// # Errors
+/// A word that cannot be a type (letters, digits, `-` and `_`, starting
+/// with a letter, as [`parse_header`] reads them).
+pub fn parse_types(text: &str) -> Result<Vec<String>, String> {
+    let mut types: Vec<String> = Vec::new();
+    for word in text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+    {
+        let valid = word.starts_with(|c: char| c.is_ascii_alphabetic())
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid {
+            return Err(format!(
+                "“{word}” is not a commit type (letters, digits, - and _)"
+            ));
+        }
+        if !types.iter().any(|t| t == word) {
+            types.push(word.to_owned());
+        }
+    }
+    Ok(types)
+}
+
 /// Whether the Conventional Commits helper shows, for a repo whose recent
 /// commits follow the convention (`detected`) or not.
 #[must_use]
@@ -656,6 +684,18 @@ mod tests {
         assert!(!conventional_enabled(ConventionalCommits::Auto, false));
         assert!(conventional_enabled(ConventionalCommits::On, false));
         assert!(!conventional_enabled(ConventionalCommits::Off, true));
+    }
+
+    #[test]
+    fn typed_types_are_split_and_checked() {
+        assert_eq!(
+            parse_types(" feat, fix deps,,feat ").unwrap(),
+            vec!["feat", "fix", "deps"]
+        );
+        assert!(parse_types("  ").unwrap().is_empty());
+        for bad in ["feat:", "2fix", "(ui)", "fix!"] {
+            assert!(parse_types(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

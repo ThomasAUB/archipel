@@ -113,6 +113,12 @@ impl Workspace {
                 self.open_palette(PaletteKind::BackgroundTint, window, cx);
             }
             "project.set_icon" => self.open_palette(PaletteKind::Icon, window, cx),
+            "project.conventional_commits" => {
+                self.open_palette(PaletteKind::ConventionalCommits, window, cx);
+            }
+            "project.conventional_types" => {
+                self.open_palette(PaletteKind::ConventionalTypes, window, cx);
+            }
             "project.set_icon_image" => self.pick_icon_image(cx),
             "repos.set_category" => {
                 let targets = self.targets();
