@@ -1,6 +1,10 @@
 //! The Conventional Commits helper of the staging panel's commit box
 //! (spec §5): type chips setting the `type(scope)!: ` header, scope
-//! suggestions, and a lint line under the box that only warns.
+//! suggestions, and a lint line under the box that only warns. A toggle
+//! beside them (shown even while the helper is hidden) shows or hides it
+//! in this repo: it starts as the project's `conventional_commits` says,
+//! and a click is a personal choice kept in the UI state, never written
+//! to the project file.
 //!
 //! The repo's recent commit subjects tell whether it follows the
 //! convention (`conventional_commits = "auto"`) and which scopes it uses;
@@ -10,6 +14,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use archipel_app::Command;
 use archipel_app::message::{
     self, Lint, clear_type, conventional_enabled, conventional_types, follows_convention,
     history_scopes, parse_header, set_scope, set_type, suggest_scopes, toggle_breaking,
@@ -25,7 +30,7 @@ use gpui_kit::{AnyElement, Context, SharedString, Window, div};
 
 use crate::staging::Staging;
 use crate::theme::color;
-use crate::widgets::chip;
+use crate::widgets::{TextTooltip, chip};
 
 /// Recent commits read to detect the convention and the scopes in use.
 const RECENT: usize = 100;
@@ -49,6 +54,9 @@ pub struct Conventional {
     mode: ConventionalCommits,
     /// The project's types.
     types: Vec<String>,
+    /// The user's choice to show or hide the helper in this repo (`None`:
+    /// as the project says).
+    overridden: Option<bool>,
     /// Folder name of the repo (its main worktree's for a linked one).
     repo_name: String,
     /// The `HEAD` the history is being or was read at (`None`: not yet).
@@ -62,6 +70,11 @@ pub struct Conventional {
 impl Conventional {
     /// Whether the chips and the lint show.
     pub fn enabled(&self) -> bool {
+        self.overridden.unwrap_or_else(|| self.default_enabled())
+    }
+
+    /// Whether they show as the project says (the toggle's default).
+    fn default_enabled(&self) -> bool {
         conventional_enabled(self.mode, self.detected)
     }
 
@@ -94,7 +107,15 @@ pub fn refresh<V: Staging>(v: &mut V, cx: &mut Context<V>) {
         cx.notify();
     }
     c.repo_name = repo_name;
-    if c.mode == ConventionalCommits::Off || c.reading == Some(head) {
+    let overridden = core.conventional_override(path.id());
+    if c.overridden != overridden {
+        c.overridden = overridden;
+        cx.notify();
+    }
+    // Off and not shown anyway: the history is not needed. Shown, it gives
+    // the scopes to suggest.
+    let unused = c.mode == ConventionalCommits::Off && overridden != Some(true);
+    if unused || c.reading == Some(head) {
         return;
     }
     c.reading = Some(head);
@@ -176,11 +197,56 @@ fn edit_message<V: Staging>(
     cx.notify();
 }
 
+/// The toggle showing or hiding the helper in this repo. It starts as the
+/// project's `conventional_commits` says; a click is the user's own choice,
+/// dropped when it comes back to what the project says.
+fn toggle_chip<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
+    let c = &v.panel().conventional;
+    let shown = c.enabled();
+    let default = c.default_enabled();
+    let project = match c.mode {
+        ConventionalCommits::Auto if c.detected => {
+            "Project default (auto): shown, recent commits follow the convention"
+        }
+        ConventionalCommits::Auto => {
+            "Project default (auto): hidden, recent commits do not follow the convention"
+        }
+        ConventionalCommits::On => "Project default: shown",
+        ConventionalCommits::Off => "Project default: hidden",
+    };
+    let mut tip = vec![
+        "Conventional Commits helper (type chips, scopes, lint)".to_owned(),
+        project.to_owned(),
+    ];
+    if c.overridden.is_some() {
+        tip.push(format!(
+            "{} here by your choice",
+            if shown { "Shown" } else { "Hidden" }
+        ));
+    }
+    let repo = v.repo_path().id();
+    chip("cc-toggle", "Conventional Commits", shown, cx)
+        .tooltip(move |_, cx| TextTooltip::view(&tip, cx))
+        .on_click(cx.listener(move |v: &mut V, _, _, cx| {
+            let shown = !shown;
+            let choice = (shown != default).then_some(shown);
+            let command = Command::SetConventionalOverride(repo, choice);
+            if let Err(e) = v.core().dispatch(command) {
+                v.report(e.to_string(), cx);
+            }
+            refresh(v, cx);
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
 /// The chip row above the commit message: the types, `!` and the scopes
-/// suggested once a type is set. `None` while the helper is hidden.
-pub fn render_chips<V: Staging>(v: &mut V, cx: &mut Context<V>) -> Option<AnyElement> {
+/// suggested once a type is set, the toggle at the end. Only the toggle
+/// while the helper is hidden.
+pub fn render_chips<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
+    let mode = toggle_chip(v, cx);
     if !v.panel().conventional.enabled() {
-        return None;
+        return div().flex().justify_end().child(mode).into_any_element();
     }
     let text = v.panel().message().read(cx).value().to_string();
     let staged: Vec<String> = v
@@ -252,17 +318,23 @@ pub fn render_chips<V: Staging>(v: &mut V, cx: &mut Context<V>) -> Option<AnyEle
             })
             .collect();
     }
-    Some(
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().flex().flex_wrap().gap_1().children(types))
-            .when(!scopes.is_empty(), |d| {
-                d.child(div().flex().flex_wrap().gap_1().children(scopes))
-            })
-            .into_any_element(),
-    )
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_1()
+                .child(div().flex().flex_wrap().gap_1().children(types))
+                .child(mode),
+        )
+        .when(!scopes.is_empty(), |d| {
+            d.child(div().flex().flex_wrap().gap_1().children(scopes))
+        })
+        .into_any_element()
 }
 
 /// The muted line under the commit message listing the rules it breaks;

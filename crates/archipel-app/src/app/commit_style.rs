@@ -1,13 +1,24 @@
 //! The project's Conventional Commits settings (spec §5), set from the
 //! action palette and saved in the project definition, so a project file
-//! carries them for the whole team.
+//! carries them for the whole team. Each user can still show or hide the
+//! helper in a repo's commit box, a choice kept in the private UI state.
 
+use archipel_model::RepoId;
 use archipel_model::project::ConventionalCommits;
 
-use super::{App, AppError, AppEvent};
+use super::{App, AppError, AppEvent, lock};
 use crate::message::parse_types;
 
 impl App {
+    /// The personal choice to show (`Some(true)`) or hide the helper in
+    /// `repo`'s commit box (`None`: as the project says).
+    #[must_use]
+    pub fn conventional_override(&self, repo: RepoId) -> Option<bool> {
+        lock(&self.session)
+            .as_ref()
+            .and_then(|s| s.ui.conventional_override(repo))
+    }
+
     /// Sets when the staging panel's Conventional Commits helper shows.
     pub(super) fn set_conventional_commits(
         &self,

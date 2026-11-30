@@ -588,11 +588,9 @@ impl Workspace {
                     _ => ConventionalCommits::Auto,
                 };
                 self.dispatch(Command::SetConventionalCommits(mode), cx);
-                self.refresh_conventional(cx);
             }
             PaletteKind::ConventionalTypes => {
                 self.dispatch(Command::SetConventionalTypes(Some(value)), cx);
-                self.refresh_conventional(cx);
             }
             PaletteKind::Category(ids) => {
                 let category = Some(value).filter(|v| !v.is_empty());
@@ -658,8 +656,9 @@ impl Workspace {
     }
 
     /// Makes the open commit boxes take the project's Conventional Commits
-    /// settings again (they otherwise do when their repo refreshes).
-    fn refresh_conventional(&mut self, cx: &mut Context<Self>) {
+    /// settings again (they otherwise do when their repo refreshes), after
+    /// a change from a palette, a commit box or another window.
+    pub(super) fn refresh_conventional(&mut self, cx: &mut Context<Self>) {
         for view in self.repo_views.values() {
             view.update(cx, crate::conventional::refresh);
         }

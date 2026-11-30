@@ -89,6 +89,8 @@ fn ui_state() -> UiState {
         worktree_sets: Vec::new(),
         set_view: archipel_model::worktree::SetView::MainOnly,
         set_show_others: true,
+        conventional_on: vec![RepoId(3)],
+        conventional_off: vec![RepoId(4)],
     }
 }
 
