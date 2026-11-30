@@ -136,11 +136,13 @@ impl Workspace {
     fn project_items(&self, window: &Window, cx: &App) -> (Vec<PaletteItem>, HashSet<String>) {
         let actions = vec![
             PaletteItem {
+                accent: None,
                 id: "+folder".into(),
                 label: "New project from a folder…".into(),
                 detail: "scan for repositories".into(),
             },
             PaletteItem {
+                accent: None,
                 id: "+file".into(),
                 label: "Open an archipel.toml…".into(),
                 detail: "shared project file".into(),
@@ -174,6 +176,7 @@ impl Workspace {
             let rank = in_windows.iter().position(|id| id == &p.id);
             let is_current = current.as_ref() == Some(&p.id);
             let item = PaletteItem {
+                accent: Some(crate::theme::to_hsla(self.core.project_accent(&p.id))),
                 id: p.id.0,
                 label,
                 detail,
@@ -203,6 +206,7 @@ impl Workspace {
             .available(&ctx)
             .into_iter()
             .map(|a| PaletteItem {
+                accent: None,
                 id: a.id().to_owned(),
                 label: a.label().to_owned(),
                 detail: ext
@@ -299,6 +303,7 @@ impl Workspace {
                 let items = remotes
                     .iter()
                     .map(|r| PaletteItem {
+                        accent: None,
                         id: r.name.clone(),
                         label: r.name.clone(),
                         detail: r.url.clone(),
@@ -332,11 +337,13 @@ impl Workspace {
                 let items = fixed
                     .into_iter()
                     .map(|(c, label, detail)| PaletteItem {
+                        accent: None,
                         id: c.setting().unwrap_or(MergeToolChoice::BUILT_IN).to_owned(),
                         label: label.into(),
                         detail: format!("{}{detail}", mark(&c)),
                     })
                     .chain(tools.iter().map(|t| PaletteItem {
+                        accent: None,
                         id: t.name.clone(),
                         label: t.name.clone(),
                         detail: format!(
@@ -410,6 +417,7 @@ impl Workspace {
                     .categories()
                     .into_iter()
                     .map(|c| PaletteItem {
+                        accent: None,
                         detail: match count(&c) {
                             1 => "1 repo".to_owned(),
                             k => format!("{k} repos"),
@@ -419,6 +427,7 @@ impl Workspace {
                     })
                     .collect();
                 items.push(PaletteItem {
+                    accent: None,
                     id: String::new(),
                     label: "No category".into(),
                     detail: "listed under Uncategorized".into(),
