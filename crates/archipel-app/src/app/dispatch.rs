@@ -185,6 +185,9 @@ impl App {
             Command::SetIcon(icon) => self.set_icon(icon)?,
             Command::SetConventionalCommits(mode) => self.set_conventional_commits(mode)?,
             Command::SetConventionalTypes(types) => self.set_conventional_types(types)?,
+            Command::SetConventionalOverride(repo, shown) => {
+                self.update_ui_state(|ui| ui.set_conventional_override(repo, shown));
+            }
             Command::ToggleWorktrees(repo) => self.toggle_worktrees(repo),
             Command::AddWorktree {
                 repo,

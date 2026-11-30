@@ -148,6 +148,10 @@ pub enum Command {
     /// space separated; `None` or blank: the default list), saved in the
     /// project definition.
     SetConventionalTypes(Option<String>),
+    /// Show (`Some(true)`) or hide the Conventional Commits helper in this
+    /// repo's commit box whatever the project says, a personal choice kept
+    /// in the UI state; `None`: as the project says.
+    SetConventionalOverride(RepoId, Option<bool>),
     /// List or unlist the linked worktrees of a repo under it (spec §10).
     ToggleWorktrees(RepoId),
     /// Create a worktree of a repo (any row of it), then copy its local

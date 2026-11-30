@@ -205,6 +205,11 @@ pub struct UiState {
     pub set_view: SetView,
     /// In a set view, list the repos outside the set (dimmed).
     pub set_show_others: bool,
+    /// Repos whose commit box shows the Conventional Commits helper
+    /// whatever the project's `conventional_commits` says (spec §5).
+    pub conventional_on: Vec<RepoId>,
+    /// Repos whose commit box hides it whatever the project says.
+    pub conventional_off: Vec<RepoId>,
 }
 
 impl UiState {
@@ -261,6 +266,32 @@ impl UiState {
         }
         self.hidden_repos.retain(|r| !ids.contains(r));
         self.expanded_worktrees.retain(|r| !ids.contains(r));
+        self.conventional_on.retain(|r| !ids.contains(r));
+        self.conventional_off.retain(|r| !ids.contains(r));
+    }
+
+    /// The personal choice to show (`Some(true)`) or hide the Conventional
+    /// Commits helper in `repo`'s commit box; `None`: as the project says.
+    #[must_use]
+    pub fn conventional_override(&self, repo: RepoId) -> Option<bool> {
+        if self.conventional_on.contains(&repo) {
+            Some(true)
+        } else if self.conventional_off.contains(&repo) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Sets the choice [`Self::conventional_override`] reads.
+    pub fn set_conventional_override(&mut self, repo: RepoId, shown: Option<bool>) {
+        self.conventional_on.retain(|&r| r != repo);
+        self.conventional_off.retain(|&r| r != repo);
+        match shown {
+            Some(true) => self.conventional_on.push(repo),
+            Some(false) => self.conventional_off.push(repo),
+            None => {}
+        }
     }
 
     /// What the current view focuses on (see [`Focus`]): the scope of
@@ -320,6 +351,8 @@ impl Default for UiState {
             worktree_sets: Vec::new(),
             set_view: SetView::All,
             set_show_others: false,
+            conventional_on: Vec::new(),
+            conventional_off: Vec::new(),
         }
     }
 }

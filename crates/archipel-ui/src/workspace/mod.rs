@@ -324,7 +324,10 @@ impl Workspace {
                     }
                 }
             }
-            AppEvent::UiStateChanged => self.drop_closed_repo_views(),
+            AppEvent::UiStateChanged => {
+                self.drop_closed_repo_views();
+                self.refresh_conventional(cx);
+            }
             AppEvent::ReposRevealed(ids) => self.reveal = ids.first().copied(),
             AppEvent::WorktreeSetCreated(report) => self.on_set_report(&report, false, cx),
             AppEvent::WorktreeSetFinished(report) => self.on_set_report(&report, true, cx),

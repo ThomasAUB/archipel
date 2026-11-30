@@ -533,6 +533,19 @@ fn conventional_commits_settings_are_saved_in_the_project() {
     assert_eq!(settings().conventional_types, vec!["feat", "fix", "deps"]);
     e.app.dispatch(Command::SetConventionalTypes(None)).unwrap();
     assert!(settings().conventional_types.is_empty());
+
+    // A personal choice per repo, kept out of the project file.
+    let repo = archipel_model::RepoId(7);
+    assert_eq!(e.app.conventional_override(repo), None);
+    e.app
+        .dispatch(Command::SetConventionalOverride(repo, Some(false)))
+        .unwrap();
+    assert_eq!(e.app.conventional_override(repo), Some(false));
+    assert_eq!(settings().conventional_commits, ConventionalCommits::On);
+    e.app
+        .dispatch(Command::SetConventionalOverride(repo, None))
+        .unwrap();
+    assert_eq!(e.app.conventional_override(repo), None);
 }
 
 #[test]

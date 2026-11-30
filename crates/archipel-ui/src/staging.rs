@@ -1390,7 +1390,7 @@ fn file_row<V: Staging>(
 }
 
 /// The commit message (with the Conventional Commits chips above it and
-/// its lint line under it, when shown), Amend and the commit buttons.
+/// its lint line under it, when shown; their toggle always), Amend and the commit buttons.
 fn commit_box<V: Staging>(v: &mut V, amend: bool, cx: &mut Context<V>) -> AnyElement {
     let message = v.panel().message.clone();
     let chips = conventional::render_chips(v, cx);
@@ -1402,7 +1402,7 @@ fn commit_box<V: Staging>(v: &mut V, amend: bool, cx: &mut Context<V>) -> AnyEle
         .gap_2()
         .border_t_1()
         .border_color(color(cx, T::BorderSubtle))
-        .children(chips)
+        .child(chips)
         .child(Textarea::new(&message))
         .children(lint)
         .child(
