@@ -1,5 +1,7 @@
 //! The refs panel: branches, tags and submodules, virtualized, and the
-//! drag and drop of branches onto each other.
+//! drag and drop of branches onto each other. Branches are grouped by the
+//! folders their names make (`feature/login` in `feature`, a remote's in
+//! the remote's folder), each folder collapsing like a section.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -29,8 +31,24 @@ use crate::staging::StagingEvent;
 pub(super) enum RefRow {
     /// Section title and entry count.
     Header(&'static str, usize),
-    /// A branch or tag; `current` when `HEAD` is on it.
-    Tip { tip: RefTip, current: bool },
+    /// A branch or tag; `current` when `HEAD` is on it. `depth` folders
+    /// hold it, and its name shows from byte `label_at` (past them).
+    Tip {
+        tip: RefTip,
+        current: bool,
+        depth: usize,
+        label_at: usize,
+    },
+    /// A folder of branches: `name`, under `depth` folders, holding `count`
+    /// branches (`current` among them); `key` names it in the collapsed
+    /// sections (`LOCAL/feature`).
+    Folder {
+        key: String,
+        name: String,
+        depth: usize,
+        count: usize,
+        current: bool,
+    },
     /// A worktree of the repo (spec §10).
     Worktree(super::worktrees::WorktreeEntry),
 }
@@ -84,9 +102,9 @@ impl RepoView {
     /// The checked-out branch, from the refs panel.
     pub(super) fn current_branch(&self) -> Option<&str> {
         self.refs.rows.iter().find_map(|r| match r {
-            RefRow::Tip { tip, current: true } if tip.kind == RefKind::LocalBranch => {
-                Some(tip.name.as_str())
-            }
+            RefRow::Tip {
+                tip, current: true, ..
+            } if tip.kind == RefKind::LocalBranch => Some(tip.name.as_str()),
             _ => None,
         })
     }
@@ -135,11 +153,27 @@ impl RepoView {
         // header and the submodules.
         let mut shown = Vec::with_capacity(refs.rows.len());
         let mut open = true;
+        // The depth of the collapsed folder whose rows are being skipped.
+        let mut folded_at: Option<usize> = None;
         for (i, row) in refs.rows.iter().enumerate() {
-            if let RefRow::Header(title, _) = row {
-                open = !is_collapsed(title);
-                shown.push(i);
-            } else if open {
+            let depth = match row {
+                RefRow::Header(title, _) => {
+                    open = !is_collapsed(title);
+                    folded_at = None;
+                    shown.push(i);
+                    continue;
+                }
+                RefRow::Tip { depth, .. } | RefRow::Folder { depth, .. } => *depth,
+                RefRow::Worktree(_) => 0,
+            };
+            if folded_at.is_some_and(|d| depth > d) {
+                continue;
+            }
+            folded_at = match row {
+                RefRow::Folder { key, depth, .. } if is_collapsed(key) => Some(*depth),
+                _ => None,
+            };
+            if open {
                 shown.push(i);
             }
         }
@@ -158,7 +192,11 @@ impl RepoView {
                         match i.checked_sub(refs.rows.len()) {
                             None => {
                                 let row = &refs.rows[i];
-                                let folded = matches!(row, RefRow::Header(t, _) if is_collapsed(t));
+                                let folded = match row {
+                                    RefRow::Header(t, _) => is_collapsed(t),
+                                    RefRow::Folder { key, .. } => is_collapsed(key),
+                                    _ => false,
+                                };
                                 if let RefRow::Worktree(entry) = row {
                                     return Some(super::worktrees::render_worktree_row(
                                         i, entry, cx,
@@ -174,7 +212,7 @@ impl RepoView {
                                 };
                                 let repo = this.path.id();
                                 let ci = match row {
-                                    RefRow::Tip { tip, current } if is_branch(tip) => {
+                                    RefRow::Tip { tip, current, .. } if is_branch(tip) => {
                                         branch_ci_mark(
                                             &tip.name,
                                             tip.kind == RefKind::RemoteBranch,
@@ -214,14 +252,15 @@ impl RepoView {
         cx.notify();
     }
 
-    /// Collapses or expands the refs pane section `title`.
-    fn toggle_ref_section(&mut self, title: &'static str, cx: &mut Context<Self>) {
+    /// Collapses or expands the refs pane section or branch folder `key`
+    /// (a section's title, a folder's [`RefRow::Folder`] key).
+    fn toggle_ref_section(&mut self, key: &str, cx: &mut Context<Self>) {
         self.core.update_ui_state(|ui| {
             let sections = &mut ui.collapsed_ref_sections;
-            if let Some(i) = sections.iter().position(|c| c == title) {
+            if let Some(i) = sections.iter().position(|c| c == key) {
                 sections.remove(i);
             } else {
-                sections.push(title.to_owned());
+                sections.push(key.to_owned());
             }
         });
         cx.notify();
@@ -314,8 +353,129 @@ fn render_refs_strip(cx: &mut Context<RepoView>) -> AnyElement {
         .into_any_element()
 }
 
+/// Left padding of a branch or folder row under `depth` folders.
+fn indent(depth: usize) -> gpui_kit::Pixels {
+    #[allow(clippy::cast_precision_loss)] // a few folders deep
+    let depth = depth as f32;
+    px(16.0 + 12.0 * depth)
+}
+
+/// The rows of the branches `tips` (each with whether it is checked out)
+/// in section `section`, grouped by the folders their names make, sorted
+/// by name: a folder row, then what it holds, a level deeper.
+pub(super) fn folder_rows(section: &str, mut tips: Vec<(RefTip, bool)>) -> Vec<RefRow> {
+    // By folder, then name: `feature/x` stays with `feature/` ahead of
+    // `feature-y`.
+    tips.sort_by(|a, b| a.0.name.split('/').cmp(b.0.name.split('/')));
+    let mut rows = Vec::with_capacity(tips.len());
+    // The open folders: name and row index.
+    let mut open: Vec<(String, usize)> = Vec::new();
+    for (tip, current) in tips {
+        let parts: Vec<&str> = tip.name.split('/').collect();
+        let folders = &parts[..parts.len() - 1];
+        let kept = open
+            .iter()
+            .zip(folders)
+            .take_while(|((name, _), f)| name == *f)
+            .count();
+        open.truncate(kept);
+        for folder in &folders[kept..] {
+            let mut key = section.to_owned();
+            for (name, _) in &open {
+                key.push('/');
+                key.push_str(name);
+            }
+            key.push('/');
+            key.push_str(folder);
+            open.push(((*folder).to_owned(), rows.len()));
+            rows.push(RefRow::Folder {
+                key,
+                name: (*folder).to_owned(),
+                depth: open.len() - 1,
+                count: 0,
+                current: false,
+            });
+        }
+        for &(_, at) in &open {
+            if let RefRow::Folder {
+                count, current: c, ..
+            } = &mut rows[at]
+            {
+                *count += 1;
+                *c |= current;
+            }
+        }
+        let label_at = tip.name.len() - parts[parts.len() - 1].len();
+        rows.push(RefRow::Tip {
+            tip,
+            current,
+            depth: open.len(),
+            label_at,
+        });
+    }
+    rows
+}
+
+/// A branch folder's row (`base`, the row's frame): its name, how many
+/// branches it holds, a dot when the checked-out one is in it; a click
+/// collapses or expands it.
+fn render_folder_row(
+    i: usize,
+    base: gpui_kit::Div,
+    row: &RefRow,
+    collapsed: bool,
+    cx: &mut Context<RepoView>,
+) -> AnyElement {
+    let RefRow::Folder {
+        key,
+        name,
+        depth,
+        count,
+        current,
+    } = row
+    else {
+        return base.into_any_element();
+    };
+    let hover = color(cx, T::BgHover);
+    let key = key.clone();
+    base.id(SharedString::from(format!("ref-{i}")))
+        .pl(indent(*depth))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .text_color(color(cx, T::FgMuted))
+        .on_click(cx.listener(move |v, _, _, cx| v.toggle_ref_section(&key, cx)))
+        .child(
+            div()
+                .w(px(12.0))
+                .flex_none()
+                .text_xs()
+                .child(if collapsed { "▸" } else { "▾" }),
+        )
+        .child(div().min_w_0().truncate().child(format!("{name}/")))
+        .child(
+            div()
+                .flex_none()
+                .ml_1()
+                .text_xs()
+                .text_color(color(cx, T::FgSubtle))
+                .child(count.to_string()),
+        )
+        // The checked-out branch is in there, folded or not.
+        .when(*current, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .ml_1()
+                    .text_xs()
+                    .text_color(color(cx, T::AccentText))
+                    .child("●"),
+            )
+        })
+        .into_any_element()
+}
+
 /// One row of the refs panel; `collapsed` for a header whose section is
-/// collapsed.
+/// collapsed, or a folder that is.
 #[allow(clippy::too_many_arguments)] // one row, everything it shows
 fn render_ref_row(
     i: usize,
@@ -367,14 +527,20 @@ fn render_ref_row(
                 .into_any_element()
         }
         RefRow::Worktree(entry) => super::worktrees::render_worktree_row(i, entry, cx),
-        RefRow::Tip { tip, current } => {
+        RefRow::Folder { .. } => render_folder_row(i, base, row, collapsed, cx),
+        RefRow::Tip {
+            tip,
+            current,
+            depth,
+            label_at,
+        } => {
             let hover = color(cx, T::BgHover);
-            let name = tip.name.clone();
+            let name = tip.name.get(*label_at..).unwrap_or(&tip.name).to_owned();
             let tip = tip.clone();
             let menu_tip = tip.clone();
             let drag_tip = tip.clone();
             base.id(SharedString::from(format!("ref-{i}")))
-                .pl_4()
+                .pl(indent(*depth))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .when(*current, |d| {
@@ -404,25 +570,25 @@ fn render_ref_row(
                     name
                 }))
                 .when_some(ci, |d, ci| d.child(render_ci_mark(i, ci, cx)))
-                .when_some(elsewhere, |d, path| {
-                    // Checked out in another worktree (spec §10).
-                    let where_ = format!("Checked out in the worktree at {}", path.display());
-                    d.child(
-                        div()
-                            .id(SharedString::from(format!("ref-wt-{i}")))
-                            .flex_none()
-                            .ml_1()
-                            .text_xs()
-                            .text_color(color(cx, T::FgSubtle))
-                            .tooltip(move |_, cx| {
-                                TextTooltip::view(std::slice::from_ref(&where_), cx)
-                            })
-                            .child(archipel_app::dashboard::WORKTREE_GLYPH),
-                    )
-                })
+                .when_some(elsewhere, |d, path| d.child(worktree_mark(i, &path, cx)))
                 .into_any_element()
         }
     }
+}
+
+/// The mark after a branch checked out in another worktree (spec §10),
+/// at `path`.
+fn worktree_mark(i: usize, path: &std::path::Path, cx: &mut Context<RepoView>) -> AnyElement {
+    let where_ = format!("Checked out in the worktree at {}", path.display());
+    div()
+        .id(SharedString::from(format!("ref-wt-{i}")))
+        .flex_none()
+        .ml_1()
+        .text_xs()
+        .text_color(color(cx, T::FgSubtle))
+        .tooltip(move |_, cx| TextTooltip::view(std::slice::from_ref(&where_), cx))
+        .child(archipel_app::dashboard::WORKTREE_GLYPH)
+        .into_any_element()
 }
 
 /// The CI mark after a branch name: its run or pull request on hover,
@@ -516,4 +682,77 @@ fn render_submodule_row(i: usize, sub: &SubmoduleInfo, cx: &mut Context<RepoView
         )
         .child(div().truncate().child(sub.name.clone()))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows of `names` in section `LOCAL` (`current` checked out), as
+    /// text: a folder as `key/ (count)`, a branch as its label, indented
+    /// two spaces a level.
+    fn shown(names: &[&str], current: &str) -> Vec<String> {
+        let tips = names
+            .iter()
+            .map(|n| {
+                let tip = RefTip {
+                    name: (*n).into(),
+                    kind: RefKind::LocalBranch,
+                    target: Oid::from_hex(&"0".repeat(40)).unwrap(),
+                };
+                (tip, *n == current)
+            })
+            .collect();
+        folder_rows("LOCAL", tips)
+            .iter()
+            .map(|row| match row {
+                RefRow::Folder {
+                    key,
+                    depth,
+                    count,
+                    current,
+                    ..
+                } => format!(
+                    "{}{key}/ ({count}){}",
+                    "  ".repeat(*depth),
+                    if *current { " ●" } else { "" }
+                ),
+                RefRow::Tip {
+                    tip,
+                    depth,
+                    label_at,
+                    ..
+                } => format!("{}{}", "  ".repeat(*depth), &tip.name[*label_at..]),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn branches_group_by_the_folders_of_their_names() {
+        assert_eq!(
+            shown(
+                &[
+                    "main",
+                    "feature/ui/menu",
+                    "fix/crash",
+                    "feature/login",
+                    "feature-x",
+                    "feature/ui/bar"
+                ],
+                "feature/ui/bar",
+            ),
+            [
+                "LOCAL/feature/ (3) ●",
+                "  login",
+                "  LOCAL/feature/ui/ (2) ●",
+                "    bar",
+                "    menu",
+                "feature-x",
+                "LOCAL/fix/ (1)",
+                "  crash",
+                "main",
+            ]
+        );
+    }
 }
