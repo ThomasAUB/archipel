@@ -19,7 +19,7 @@ use crate::staging;
 use crate::working_copy;
 
 use super::graph_paint::{lanes_above, stash_lane};
-use super::refs_panel::{RefList, RefRow};
+use super::refs_panel::{RefList, RefRow, folder_rows};
 use super::{HeadLink, MAX_LANES_SHOWN, PlacedStash, RepoView, Selected, SharedView, lock};
 
 /// Graph rows laid out at a time while looking for the HEAD commit.
@@ -271,14 +271,15 @@ impl RepoView {
                 ("REMOTE", RefKind::RemoteBranch, remote),
             ] {
                 list.rows.push(RefRow::Header(title, branches.len()));
-                list.rows.extend(branches.into_iter().map(|b| RefRow::Tip {
-                    current: b.is_head,
-                    tip: RefTip {
+                let tips = branches.into_iter().map(|b| {
+                    let tip = RefTip {
                         name: b.name,
                         kind,
                         target: b.target,
-                    },
-                }));
+                    };
+                    (tip, b.is_head)
+                });
+                list.rows.extend(folder_rows(title, tips.collect()));
                 // After LOCAL, the worktrees of the repo (spec §10).
                 if kind == RefKind::LocalBranch {
                     list.rows.push(RefRow::Header("WORKTREES", worktrees.len()));
@@ -289,6 +290,8 @@ impl RepoView {
             list.rows.push(RefRow::Header("TAGS", tags.len()));
             list.rows.extend(tags.into_iter().map(|t| RefRow::Tip {
                 current: false,
+                depth: 0,
+                label_at: 0,
                 tip: RefTip {
                     name: t.name,
                     kind: RefKind::Tag,

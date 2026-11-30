@@ -184,7 +184,8 @@ pub struct UiState {
     /// is the "Uncategorized" group.
     pub collapsed_categories: Vec<String>,
     /// Collapsed sections of a repo view's refs pane, by title (`LOCAL`,
-    /// `REMOTE`, `TAGS`, `SUBMODULES`), shared by all repo views.
+    /// `REMOTE`, `TAGS`, `SUBMODULES`), and its collapsed branch folders,
+    /// by section and path (`LOCAL/feature`), shared by all repo views.
     pub collapsed_ref_sections: Vec<String>,
     /// Commit graph columns hidden in the repo views; the exact date and
     /// time is hidden until asked for.
