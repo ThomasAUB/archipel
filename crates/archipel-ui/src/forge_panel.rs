@@ -25,8 +25,10 @@ use archipel_model::forge::{
 };
 use archipel_model::{RepoId, Timestamp};
 use archipel_theme::ColorToken as T;
+use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, EventEmitter, PathPromptOptions, SharedString, Subscription, Window, div, px,
@@ -104,7 +106,7 @@ pub struct ForgePanel {
     /// The pull request whose assignees are being edited: `(repo, number)`.
     assigning: Option<(RepoId, u64)>,
     /// The assignees picked in that editor.
-    assign_picks: Vec<String>,
+    assign: Picker,
     /// Who the pull requests of each repo can be assigned to (read once
     /// per listing), or why it could not be read.
     assignable: HashMap<RepoId, Result<Vec<String>, String>>,
@@ -115,7 +117,7 @@ pub struct ForgePanel {
     target: Entity<InputState>,
     draft: bool,
     /// Who the new pull requests are assigned to.
-    pr_assignees: Vec<String>,
+    pr_assignees: Picker,
     // Open issues.
     issues: Vec<RepoIssues>,
     close_reason: CloseReason,
@@ -127,8 +129,8 @@ pub struct ForgePanel {
     issue_repo: Option<RepoId>,
     issue_title: Entity<InputState>,
     issue_description: Entity<TextareaState>,
-    issue_labels: Vec<String>,
-    issue_assignees: Vec<String>,
+    issue_labels: Picker,
+    issue_assignees: Picker,
     // Clone.
     /// URLs to clone (one or several).
     url: Entity<InputState>,
@@ -142,6 +144,8 @@ pub struct ForgePanel {
     report: Vec<Line>,
     /// Enter in the URL field clones.
     _url_enter: Subscription,
+    /// The pickers' picks follow their combo boxes.
+    _pickers: [Subscription; 4],
 }
 
 impl EventEmitter<ForgePanelEvent> for ForgePanel {}
@@ -154,13 +158,104 @@ fn kind_label(kind: &ForgeKind) -> String {
     }
 }
 
-/// Adds `item` to `list`, or removes it when there.
-fn toggle(list: &mut Vec<String>, item: &str) {
-    match list.iter().position(|x| x == item) {
-        Some(i) => {
-            list.remove(i);
+/// Names to pick from: logins or labels.
+type Names = SearchableVec<String>;
+
+/// A multi-select combo box filtered as one types: who a pull request or
+/// issue is assigned to, an issue's labels. The picks live here; the
+/// choices are set by the panel and handed to the combo box when they (or
+/// the picks) change.
+struct Picker {
+    state: Entity<ComboboxState<Names>>,
+    /// Shown when nothing is picked.
+    placeholder: &'static str,
+    /// Shown in the empty search field.
+    search: &'static str,
+    /// What can be picked.
+    choices: Vec<String>,
+    /// What is picked.
+    picks: Vec<String>,
+    /// The choices and picks the combo box last got: handing them again
+    /// would clear what is typed in its search field.
+    shown: Option<(Vec<String>, Vec<String>)>,
+}
+
+impl Picker {
+    /// A picker, and the subscription keeping `field(panel).picks` in step
+    /// with what is clicked in it.
+    fn new(
+        field: fn(&mut ForgePanel) -> &mut Self,
+        (placeholder, search): (&'static str, &'static str),
+        window: &mut Window,
+        cx: &mut Context<ForgePanel>,
+    ) -> (Self, Subscription) {
+        let state = cx.new(|cx| {
+            ComboboxState::new(Names::new(Vec::new()), Vec::new(), window, cx)
+                .multiple(true)
+                .searchable(true)
+        });
+        let sub = cx.subscribe_in(&state, window, move |p, _, event, _, cx| {
+            if let ComboboxEvent::Change(picks) = event {
+                let picker = field(p);
+                picker.picks.clone_from(picks);
+                if let Some(shown) = &mut picker.shown {
+                    shown.1.clone_from(picks);
+                }
+                cx.notify();
+            }
+        });
+        let picker = Self {
+            state,
+            placeholder,
+            search,
+            choices: Vec::new(),
+            picks: Vec::new(),
+            shown: None,
+        };
+        (picker, sub)
+    }
+
+    /// A picker of logins.
+    fn users(
+        field: fn(&mut ForgePanel) -> &mut Self,
+        window: &mut Window,
+        cx: &mut Context<ForgePanel>,
+    ) -> (Self, Subscription) {
+        Self::new(
+            field,
+            ("No one assigned (click to pick)", "Type a login"),
+            window,
+            cx,
+        )
+    }
+
+    /// Hands the choices (the picks included) and the picks to the combo
+    /// box when they changed since last time.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<ForgePanel>) {
+        let mut choices = self.choices.clone();
+        for pick in &self.picks {
+            if !choices.contains(pick) {
+                choices.push(pick.clone());
+            }
         }
-        None => list.push(item.to_owned()),
+        let wanted = (choices, self.picks.clone());
+        if self.shown.as_ref() == Some(&wanted) {
+            return;
+        }
+        self.state.update(cx, |s, cx| {
+            s.set_items(Names::new(wanted.0.clone()), window, cx);
+            s.set_selected_values(&wanted.1, window, cx);
+        });
+        self.shown = Some(wanted);
+    }
+
+    /// The combo box.
+    fn render(&self) -> Combobox<Names> {
+        Combobox::new(&self.state)
+            .w_full()
+            .placeholder(self.placeholder)
+            .search_placeholder(self.search)
+            .cleanable(true)
     }
 }
 
@@ -172,6 +267,7 @@ fn pr_ref(forge: Option<&ForgeRepo>, number: u64) -> String {
 
 impl ForgePanel {
     /// Opens the panel on `tab`.
+    #[allow(clippy::too_many_lines)] // one field per form control
     pub fn new(
         core: Arc<Core>,
         tab: ForgeTab,
@@ -214,6 +310,16 @@ impl ForgePanel {
                 .placeholder("Description (Markdown)")
         });
         let close_comment = input("Closing comment (optional, Markdown)", window, cx);
+        let (assign, assign_sub) = Picker::users(|p| &mut p.assign, window, cx);
+        let (pr_assignees, pr_assignees_sub) = Picker::users(|p| &mut p.pr_assignees, window, cx);
+        let (issue_labels, labels_sub) = Picker::new(
+            |p| &mut p.issue_labels,
+            ("No label (click to pick)", "Type a label"),
+            window,
+            cx,
+        );
+        let (issue_assignees, issue_assignees_sub) =
+            Picker::users(|p| &mut p.issue_assignees, window, cx);
         let issue_title = input("Issue title", window, cx);
         let issue_description = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -234,9 +340,9 @@ impl ForgePanel {
             delete_branch: true,
             armed: Armed::default(),
             assigning: None,
-            assign_picks: Vec::new(),
+            assign,
             assignable: HashMap::new(),
-            pr_assignees: Vec::new(),
+            pr_assignees,
             plan: None,
             title,
             description,
@@ -250,8 +356,8 @@ impl ForgePanel {
             issue_repo: None,
             issue_title,
             issue_description,
-            issue_labels: Vec::new(),
-            issue_assignees: Vec::new(),
+            issue_labels,
+            issue_assignees,
             url,
             account: None,
             namespaces: Vec::new(),
@@ -262,6 +368,12 @@ impl ForgePanel {
             ssh: false,
             report: Vec::new(),
             _url_enter: url_enter,
+            _pickers: [
+                assign_sub,
+                pr_assignees_sub,
+                labels_sub,
+                issue_assignees_sub,
+            ],
         };
         panel.show(tab, window, cx);
         panel
@@ -612,7 +724,7 @@ impl ForgePanel {
             return;
         };
         self.assigning = Some((repo, number));
-        self.assign_picks = pr.assignees;
+        self.assign.picks = pr.assignees;
         if !self.assignable.contains_key(&repo) {
             let core = self.core.clone();
             self.run(
@@ -636,7 +748,7 @@ impl ForgePanel {
             return;
         };
         let label = format!("{} {}", forge.path, pr_ref(Some(&forge), number));
-        let asked = self.assign_picks.clone();
+        let asked = self.assign.picks.clone();
         let wanted = asked.clone();
         let core = self.core.clone();
         self.run(
@@ -677,25 +789,49 @@ impl ForgePanel {
         );
     }
 
-    /// The assignee editor under a pull request row: a chip per user who
-    /// can be assigned (and per current assignee), Save and Cancel.
+    /// Gives the pickers who can be picked: for the pull request being
+    /// assigned, who its repo's pull requests can be assigned to and its
+    /// current assignees; for new pull requests, see [`Self::new_pr_users`].
+    fn sync_pickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((repo, number)) = self.assigning {
+            let mut users = match self.assignable.get(&repo) {
+                Some(Ok(list)) => list.clone(),
+                _ => Vec::new(),
+            };
+            if let Some((_, pr)) = self.listed(repo, number) {
+                for login in pr.assignees {
+                    if !users.contains(&login) {
+                        users.push(login);
+                    }
+                }
+            }
+            self.assign.choices = users;
+            self.assign.sync(window, cx);
+        }
+        if let Some(users) = self.plan.as_ref().map(|plan| self.new_pr_users(plan).0) {
+            self.pr_assignees.choices = users;
+            self.pr_assignees.sync(window, cx);
+        }
+        let choices = self
+            .issue_target()
+            .and_then(|t| t.choices.as_ref().ok())
+            .cloned()
+            .unwrap_or_default();
+        self.issue_labels.choices = choices.labels;
+        self.issue_labels.sync(window, cx);
+        self.issue_assignees.choices = choices.assignees;
+        self.issue_assignees.sync(window, cx);
+    }
+
+    /// The assignee editor under a pull request row: a combo box of who
+    /// can be assigned (and the current assignees), Save and Cancel.
     fn assign_editor(
         &self,
         id: &str,
         repo: RepoId,
-        current: &[String],
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let known = self.assignable.get(&repo);
-        let mut users: Vec<String> = match known {
-            Some(Ok(list)) => list.clone(),
-            _ => Vec::new(),
-        };
-        for login in current.iter().chain(&self.assign_picks) {
-            if !users.contains(login) {
-                users.push(login.clone());
-            }
-        }
         let (note, tone) = match known {
             None => (Some("Reading who can be assigned…".to_owned()), T::FgSubtle),
             Some(Err(e)) => (Some(e.clone()), T::StatusError),
@@ -709,19 +845,6 @@ impl ForgePanel {
             ),
             Some(Ok(_)) => (None, T::FgSubtle),
         };
-        let chips = users.into_iter().enumerate().map(|(i, login)| {
-            let on = self.assign_picks.contains(&login);
-            chip(
-                SharedString::from(format!("{id}-user-{i}")),
-                login.clone(),
-                on,
-                cx,
-            )
-            .on_click(cx.listener(move |p, _, _, cx| {
-                toggle(&mut p.assign_picks, &login);
-                cx.notify();
-            }))
-        });
         div()
             .flex()
             .flex_col()
@@ -738,9 +861,9 @@ impl ForgePanel {
                 div()
                     .text_xs()
                     .text_color(color(cx, T::FgSubtle))
-                    .child("ASSIGNEES (click to pick or drop)"),
+                    .child("ASSIGNEES"),
             )
-            .child(div().flex().flex_wrap().gap_1().children(chips))
+            .child(self.assign.render())
             .children(note.map(|note| div().text_xs().text_color(color(cx, tone)).child(note)))
             .child(
                 div()
@@ -776,7 +899,7 @@ impl ForgePanel {
 
     fn prepare(&mut self, ids: Vec<RepoId>, window: &mut Window, cx: &mut Context<Self>) {
         self.plan = None;
-        self.pr_assignees.clear();
+        self.pr_assignees.picks.clear();
         let core = self.core.clone();
         self.run(
             async move { core.prepare_pull_requests(&ids).await },
@@ -824,14 +947,10 @@ impl ForgePanel {
         }
     }
 
-    /// The assignee chips of the new pull requests: everyone the selected
+    /// Who the new pull requests can be assigned to: everyone the selected
     /// repos' pull requests can be assigned to, and a note on what could
     /// not be read.
-    fn new_pr_assignees(
-        &self,
-        plan: &PullRequestPlan,
-        cx: &mut Context<Self>,
-    ) -> (Vec<gpui_kit::AnyElement>, Option<(String, T)>) {
+    fn new_pr_users(&self, plan: &PullRequestPlan) -> (Vec<String>, Option<(String, T)>) {
         let mut users: Vec<String> = Vec::new();
         let (mut reading, mut errors) = (false, Vec::new());
         for t in plan.selected().filter(|t| t.problem.is_none()) {
@@ -848,11 +967,6 @@ impl ForgePanel {
             }
         }
         users.sort_by_key(|l| l.to_lowercase());
-        for login in &self.pr_assignees {
-            if !users.contains(login) {
-                users.push(login.clone());
-            }
-        }
         let note = if !errors.is_empty() {
             Some((errors.join(" · "), T::StatusError))
         } else if reading {
@@ -867,25 +981,7 @@ impl ForgePanel {
         } else {
             None
         };
-        let chips = users
-            .into_iter()
-            .enumerate()
-            .map(|(i, login)| {
-                let on = self.pr_assignees.contains(&login);
-                chip(
-                    SharedString::from(format!("f-pr-assignee-{i}")),
-                    login.clone(),
-                    on,
-                    cx,
-                )
-                .on_click(cx.listener(move |p, _, _, cx| {
-                    toggle(&mut p.pr_assignees, &login);
-                    cx.notify();
-                }))
-                .into_any_element()
-            })
-            .collect();
-        (chips, note)
+        (users, note)
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -896,7 +992,7 @@ impl ForgePanel {
         let description = self.description.read(cx).value().to_string();
         let target = self.target.read(cx).value().trim().to_owned();
         let draft = self.draft;
-        let assignees = self.pr_assignees.clone();
+        let assignees = self.pr_assignees.picks.clone();
         let core = self.core.clone();
         self.run(
             async move {
@@ -1117,8 +1213,11 @@ impl ForgePanel {
             .and_then(|t| t.choices.as_ref().ok())
             .cloned()
             .unwrap_or_default();
-        self.issue_labels.retain(|l| choices.labels.contains(l));
+        self.issue_labels
+            .picks
+            .retain(|l| choices.labels.contains(l));
         self.issue_assignees
+            .picks
             .retain(|a| choices.assignees.contains(a));
     }
 
@@ -1134,8 +1233,8 @@ impl ForgePanel {
         let draft = IssueDraft {
             title: self.issue_title.read(cx).value().to_string(),
             description: self.issue_description.read(cx).value().to_string(),
-            labels: self.issue_labels.clone(),
-            assignees: self.issue_assignees.clone(),
+            labels: self.issue_labels.picks.clone(),
+            assignees: self.issue_assignees.picks.clone(),
         };
         let core = self.core.clone();
         let path = forge.path.clone();
@@ -1149,8 +1248,8 @@ impl ForgePanel {
                         .update(cx, |t, cx| t.set_value("", window, cx));
                     p.issue_description
                         .update(cx, |t, cx| t.set_value("", window, cx));
-                    p.issue_labels.clear();
-                    p.issue_assignees.clear();
+                    p.issue_labels.picks.clear();
+                    p.issue_assignees.picks.clear();
                     let text = format!("Created {path} #{}", created.number);
                     p.report = vec![(
                         format!("{text}: {}", created.url),
@@ -1472,7 +1571,7 @@ impl ForgePanel {
                 list = list.child(self.open_row(ri, r, pr, cx));
                 if self.assigning == Some((r.repo, pr.number)) {
                     let id = format!("f-assign-{ri}-{}", pr.number);
-                    list = list.child(self.assign_editor(&id, r.repo, &pr.assignees, cx));
+                    list = list.child(self.assign_editor(&id, r.repo, cx));
                 }
             }
         }
@@ -1671,7 +1770,7 @@ impl ForgePanel {
         };
         let mismatch = plan.branch_mismatch();
         let count = plan.selected().count();
-        let (assignees, note) = self.new_pr_assignees(plan, cx);
+        let note = self.new_pr_users(plan).1;
         let rows = plan.targets.iter().enumerate().map(|(i, t)| {
             let id = t.repo;
             let selected = t.selected && t.problem.is_none();
@@ -1732,10 +1831,8 @@ impl ForgePanel {
             .child(Input::new(&self.title))
             .child(Textarea::new(&self.description))
             .child(Input::new(&self.target))
-            .child(section("ASSIGNEES (click to pick or drop)", cx))
-            .when(!assignees.is_empty(), |d| {
-                d.child(div().flex().flex_wrap().gap_1().children(assignees))
-            })
+            .child(section("ASSIGNEES", cx))
+            .child(self.pr_assignees.render())
             .children(note.map(|(note, tone)| {
                 div()
                     .px_2()
@@ -2002,33 +2099,6 @@ impl ForgePanel {
             .and_then(|t| t.choices.as_ref().ok())
             .cloned()
             .unwrap_or_default();
-        let labels = choices.labels.into_iter().enumerate().map(|(i, label)| {
-            let on = self.issue_labels.contains(&label);
-            chip(
-                SharedString::from(format!("f-label-{i}")),
-                label.clone(),
-                on,
-                cx,
-            )
-            .on_click(cx.listener(move |p, _, _, cx| {
-                toggle(&mut p.issue_labels, &label);
-                cx.notify();
-            }))
-        });
-        let assignees = choices.assignees.into_iter().enumerate().map(|(i, login)| {
-            let on = self.issue_assignees.contains(&login);
-            chip(
-                SharedString::from(format!("f-assignee-{i}")),
-                login.clone(),
-                on,
-                cx,
-            )
-            .on_click(cx.listener(move |p, _, _, cx| {
-                toggle(&mut p.issue_assignees, &login);
-                cx.notify();
-            }))
-        });
-        let (labels, assignees): (Vec<_>, Vec<_>) = (labels.collect(), assignees.collect());
         let usable = self.issue_target().is_some();
         div()
             .flex()
@@ -2047,13 +2117,13 @@ impl ForgePanel {
             .when(usable, |d| {
                 d.child(Input::new(&self.issue_title))
                     .child(Textarea::new(&self.issue_description))
-                    .when(!labels.is_empty(), |d| {
+                    .when(!choices.labels.is_empty(), |d| {
                         d.child(section("LABELS", cx))
-                            .child(div().flex().flex_wrap().gap_1().children(labels))
+                            .child(self.issue_labels.render())
                     })
-                    .when(!assignees.is_empty(), |d| {
+                    .when(!choices.assignees.is_empty(), |d| {
                         d.child(section("ASSIGNEES", cx))
-                            .child(div().flex().flex_wrap().gap_1().children(assignees))
+                            .child(self.issue_assignees.render())
                     })
                     .child(
                         div().flex().justify_end().child(
@@ -2281,7 +2351,8 @@ impl ForgePanel {
 
 impl Render for ForgePanel {
     #[allow(clippy::too_many_lines)] // declarative element tree
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pickers(window, cx);
         let tabs = [
             ("f-tab-accounts", "Accounts", ForgeTab::Accounts),
             ("f-tab-open", "Pull requests", ForgeTab::Open(Vec::new())),
