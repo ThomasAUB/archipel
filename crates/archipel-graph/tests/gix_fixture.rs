@@ -422,3 +422,39 @@ fn bench_100k() {
         hits.rows.len()
     );
 }
+
+#[test]
+fn the_reflog_adds_its_lost_commits_to_the_graph() {
+    let (dir, repo) = fixture(20);
+    let path = repo.as_path();
+    std::fs::write(path.join("amended.txt"), "first").unwrap();
+    git(path, &["add", "-A"]).unwrap();
+    git(path, &["commit", "-q", "-m", "before the amend"]).unwrap();
+    std::fs::write(path.join("amended.txt"), "second").unwrap();
+    git(path, &["add", "-A"]).unwrap();
+    git(path, &["commit", "-q", "--amend", "-m", "after the amend"]).unwrap();
+    let caches = Arc::new(CacheRegistry::new());
+
+    let mut plain = view(&dir.path().join("plain"), &caches, GraphOptions::default());
+    open(&mut plain, &repo);
+    let mut reflog = view(
+        &dir.path().join("reflog"),
+        &caches,
+        GraphOptions {
+            show_reflog: true,
+            ..GraphOptions::default()
+        },
+    );
+    open(&mut reflog, &repo);
+
+    // One more row: the commit the amend replaced, badged `HEAD@{1}`.
+    assert_eq!(reflog.row_count(), plain.row_count() + 1);
+    let rows = reflog.rows(0..reflog.row_count()).unwrap();
+    let lost: Vec<&str> = rows
+        .iter()
+        .flat_map(|r| &r.refs)
+        .filter(|t| t.kind == RefKind::Reflog)
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(lost, ["HEAD@{1}"]);
+}

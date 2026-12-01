@@ -47,8 +47,26 @@ impl HistoryReader for GixReader {
         sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
         cancel: &CancelToken,
     ) -> Result<(), GitError> {
+        self.walk_topology_with(path, order, &[], sink, cancel)
+    }
+
+    fn walk_topology_with(
+        &self,
+        path: &RepoPath,
+        order: WalkOrder,
+        extra: &[Oid],
+        sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
+        cancel: &CancelToken,
+    ) -> Result<(), GitError> {
         let repo = self.open(path)?;
-        let tips = tips(&repo)?;
+        let mut tips = tips(&repo)?;
+        if !extra.is_empty() {
+            for oid in extra {
+                tips.push(to_gix(*oid)?);
+            }
+            tips.sort_unstable();
+            tips.dedup();
+        }
         if tips.is_empty() {
             return Ok(());
         }

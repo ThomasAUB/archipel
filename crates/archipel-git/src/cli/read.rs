@@ -349,10 +349,22 @@ impl HistoryReader for GitCli {
         sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
         cancel: &CancelToken,
     ) -> Result<(), GitError> {
+        self.walk_topology_with(repo, order, &[], sink, cancel)
+    }
+
+    fn walk_topology_with(
+        &self,
+        repo: &RepoPath,
+        order: WalkOrder,
+        extra: &[Oid],
+        sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
+        cancel: &CancelToken,
+    ) -> Result<(), GitError> {
         // Only the refs the graph labels start a walk: backups such as
         // `refs/original/*` or `refs/notes/*` would draw unlabelled lines.
         let head = self.resolve(repo, "HEAD")?;
         if head.is_none()
+            && extra.is_empty()
             && self
                 .read(
                     repo,
@@ -377,6 +389,8 @@ impl HistoryReader for GitCli {
             args.push("HEAD");
         }
         args.extend(["--branches", "--remotes", "--tags"]);
+        let extra: Vec<String> = extra.iter().map(ToString::to_string).collect();
+        args.extend(extra.iter().map(String::as_str));
         let cmd = Cmd::new(repo.as_path(), CmdKind::Read, &args).cancel(cancel);
         self.runner.stream(cmd, b'\n', &mut |line| {
             let text = std::str::from_utf8(line).map_err(|e| GitError::Backend(e.to_string()))?;

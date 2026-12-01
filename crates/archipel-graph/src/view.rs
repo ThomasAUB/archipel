@@ -700,6 +700,13 @@ impl HistoryView {
         cancel: &CancelToken,
     ) -> Result<(Loaded, CacheStatus), GraphError> {
         let key = topology::topology_key(repo, self.options.walk_order, &tips);
+        // The walk starts from the refs itself; the reflog's lost commits
+        // are added to them.
+        let extra: Vec<Oid> = tips
+            .iter()
+            .filter(|t| t.kind == RefKind::Reflog)
+            .map(|t| t.target)
+            .collect();
         let path = self.cache_path(repo);
         let interval = self.options.interval();
         let assemble = move |topo| Loaded {
@@ -740,6 +747,7 @@ impl HistoryView {
             history: Arc::clone(&self.history),
             repo: repo.clone(),
             order: self.options.walk_order,
+            extra,
             key,
             checkpoint_interval: interval,
             head_rows: u32::try_from(self.options.stream_rows.max(1)).unwrap_or(u32::MAX),
