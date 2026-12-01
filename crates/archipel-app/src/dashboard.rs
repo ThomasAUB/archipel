@@ -615,15 +615,8 @@ impl DashboardColumn for VersionColumn {
         row.summary()
             .map_or(SortKey::None, |s| SortKey::Text(version_cell(s).text))
     }
-    /// "n unreleased": the commits on the branch since its latest release
-    /// tag (issue #142), a hint to make a release.
-    fn badge(&self, row: &DashboardRow) -> Option<CellBadge> {
-        let (_, count) = unreleased(row)?;
-        Some(CellBadge {
-            text: format!("{count} unreleased"),
-            tone: Tone::Ahead,
-        })
-    }
+    /// The commits on the branch since its latest release tag (issue
+    /// #142), a hint to make a release.
     fn tooltip(&self, row: &DashboardRow) -> Option<Vec<String>> {
         let (tag, count) = unreleased(row)?;
         let commits = if count == 1 { "commit" } else { "commits" };
@@ -1246,24 +1239,20 @@ mod tests {
     }
 
     #[test]
-    fn version_badge_counts_unreleased_commits() {
+    fn version_tooltip_counts_unreleased_commits() {
         let version = VersionColumn;
         let past = row("app", |s| s.describe = Some("v1.2.0-3-gabc1234".into()));
-        let badge = version.badge(&past).unwrap();
-        assert_eq!(
-            (badge.text.as_str(), badge.tone),
-            ("3 unreleased", Tone::Ahead)
-        );
+        assert!(version.badge(&past).is_none(), "no badge, only the tooltip");
         assert_eq!(version.tooltip(&past).unwrap()[0], "3 commits since v1.2.0");
         let on_tag = row("app", |s| s.describe = Some("v1.2.0".into()));
-        assert!(version.badge(&on_tag).is_none());
+        assert!(version.tooltip(&on_tag).is_none());
         let other_tag = row("app", |s| s.describe = Some("nightly-3-gabc1234".into()));
-        assert!(version.badge(&other_tag).is_none());
+        assert!(version.tooltip(&other_tag).is_none());
         let detached = row("app", |s| {
             s.describe = Some("v1.2.0-3-gabc1234".into());
             s.head = HeadState::Detached(Oid::from_hex(&"ab".repeat(20)).unwrap());
         });
-        assert!(version.badge(&detached).is_none());
+        assert!(version.tooltip(&detached).is_none());
     }
 
     #[test]
