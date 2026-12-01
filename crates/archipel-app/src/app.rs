@@ -68,7 +68,7 @@ pub use issues::{ClosedIssue, IssueTarget, RepoIssues};
 pub use projects::{DirectoryTarget, file_project_id};
 pub use publish::{PUBLISH_REMOTE, PublishOutcome, PublishTarget, publish_name};
 pub use releases::{
-    ReleaseCandidate, ReleaseOutcome, ReleasePlan, ReleasePreview, release_summary,
+    ReleaseCandidate, ReleaseOutcome, ReleasePlan, ReleasePreview, TemplateLearned, release_summary,
 };
 use session::Session;
 pub use update_check::UpdateInstall;

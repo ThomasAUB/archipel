@@ -175,3 +175,72 @@ fn releases_a_repo_with_rules_learned_from_its_last_bump() {
     assert!(again[0].commits.is_empty());
     assert_eq!(again[0].learned_from, None);
 }
+
+#[test]
+fn a_picked_template_warnings_leftovers_and_the_bump_diff() {
+    let e = Env::new();
+    // Not pushed, mentions the old version, and something uncommitted.
+    write_commit(
+        &e.repo,
+        "README.md",
+        "Install 0.2.0 from crates.io\n",
+        "docs: readme",
+    );
+    std::fs::write(e.repo.join("notes.txt"), "draft\n").unwrap();
+    e.open();
+    let app = e.app();
+    let repo = app.rows()[0].id;
+
+    let bump = git(
+        &e.repo,
+        &["log", "--format=%H", "--grep=Bump version to 0.2.0"],
+    );
+    let bump = archipel_model::Oid::from_hex(&bump).unwrap();
+    let learned = e.block_on(app.use_release_template(repo, bump)).unwrap();
+    assert_eq!(
+        (learned.old.to_string(), learned.new.to_string()),
+        ("0.1.0".to_owned(), "0.2.0".to_owned())
+    );
+    assert!(!learned.rules.is_empty());
+    let saved = app.project_settings();
+    assert_eq!(saved.release_bump, learned.rules);
+    assert_eq!(
+        saved.release_commit_message.as_deref(),
+        Some("Bump version to {version}")
+    );
+    let not_a_bump = git(&e.repo, &["log", "--format=%H", "--grep=feat: add b"]);
+    let not_a_bump = archipel_model::Oid::from_hex(&not_a_bump).unwrap();
+    assert!(
+        e.block_on(app.use_release_template(repo, not_a_bump))
+            .is_err()
+    );
+
+    let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
+    assert_eq!(c.learned_from, None, "the project's rules are used");
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| w.starts_with("1 commit not pushed")),
+        "{:?}",
+        c.warnings
+    );
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| w.starts_with("Uncommitted changes")),
+        "{:?}",
+        c.warnings
+    );
+
+    let p = e
+        .block_on(app.release_preview(c, &Version::parse("0.3.0").unwrap()))
+        .unwrap();
+    let lines = &p.bump.lines[0];
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].line, 3);
+    assert_eq!(lines[0].old.as_deref(), Some("version = \"0.2.0\""));
+    assert_eq!(lines[0].new, "version = \"0.3.0\"");
+    assert_eq!(p.leftovers.len(), 1, "{:?}", p.leftovers);
+    assert_eq!(p.leftovers[0].0, "README.md");
+    assert_eq!(p.leftovers[0].1.line, 1);
+}

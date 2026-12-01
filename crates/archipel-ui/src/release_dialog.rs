@@ -5,6 +5,7 @@
 //! commits the bump, tags, pushes and creates the forge releases, then the
 //! dialog lists how each repo went.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use archipel_app::release::{Bump, FIRST_VERSION, Version};
@@ -22,7 +23,8 @@ use gpui_kit::{
     Context, Entity, EventEmitter, KeyDownEvent, SharedString, Subscription, Window, div, px,
 };
 
-use crate::theme::color;
+use crate::markdown_view::MarkdownDoc;
+use crate::theme::{color, mono_font};
 use crate::widgets::{
     button, check, check_box, chip, dialog_frame, field, list_row, primary_button, section,
 };
@@ -77,6 +79,8 @@ pub struct ReleaseDialog {
     rows: Option<Result<Vec<Row>, String>>,
     selected: usize,
     notes: Entity<TextareaState>,
+    /// The notes rendered, while "Preview" is on.
+    notes_preview: Option<MarkdownDoc>,
     push: bool,
     forge: bool,
     busy: bool,
@@ -115,6 +119,7 @@ impl ReleaseDialog {
             rows: None,
             selected: 0,
             notes,
+            notes_preview: None,
             push: true,
             forge: true,
             busy: false,
@@ -242,6 +247,7 @@ impl ReleaseDialog {
                     Err(e) => Err(e.to_string()),
                 });
                 if selected {
+                    d.notes_preview = None;
                     d.show_notes(window, cx);
                 }
                 cx.notify();
@@ -265,6 +271,7 @@ impl ReleaseDialog {
 
     fn select(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = i;
+        self.notes_preview = None;
         self.show_notes(window, cx);
         cx.notify();
     }
@@ -431,13 +438,14 @@ impl ReleaseDialog {
             .collect()
     }
 
-    /// Tag, bump, commit message and notes of the selected row.
+    /// Tag, checks, bump (its diff), commit message, forge and notes of
+    /// the selected row.
     fn render_detail(&self, row: &Row, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let c = &row.candidate;
         let muted = color(cx, T::FgMuted);
         let warn = color(cx, T::StatusWarning);
-        let mut out = div().flex().flex_col().gap_2();
-        match &row.preview {
+        let out = div().flex().flex_col().gap_2();
+        let p = match &row.preview {
             None => {
                 return out
                     .child(div().text_color(muted).child("Preparing…"))
@@ -448,64 +456,204 @@ impl ReleaseDialog {
                     .child(div().text_color(color(cx, T::StatusError)).child(e.clone()))
                     .into_any_element();
             }
-            Some(Ok(p)) => {
-                out = out.child(field("Tag", div().child(p.tag.clone()), cx));
-                let bump: gpui_kit::AnyElement = if c.rules.is_empty() {
+            Some(Ok(p)) => p,
+        };
+        let mut out = out.child(field("Tag", div().child(p.tag.clone()), cx));
+        let mut checks: Vec<String> = c.warnings.clone();
+        if !c.has_upstream {
+            checks.push("The branch has no upstream: released locally, not pushed".into());
+        }
+        if !checks.is_empty() {
+            out = out.child(field(
+                "Check",
+                div()
+                    .flex()
+                    .flex_col()
+                    .text_color(warn)
+                    .children(checks.into_iter().map(|w| div().child(w))),
+                cx,
+            ));
+        }
+        out = out.child(field("Bump", Self::render_bump(c, p, cx), cx));
+        if !p.bump.edits.is_empty() {
+            out = out.child(field("Commit", div().child(p.commit_message.clone()), cx));
+        }
+        let forge = match &c.forge {
+            Ok(f) => format!("{} on {}", f.path, f.account.host),
+            Err(e) => e.clone(),
+        };
+        out = out.child(field("Forge", div().text_color(muted).child(forge), cx));
+        let preview_chip = chip(
+            "rel-notes-preview",
+            "Preview",
+            self.notes_preview.is_some(),
+            cx,
+        )
+        .on_click(cx.listener(|d, _, _, cx| d.toggle_notes_preview(cx)));
+        out = out.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
                     div()
+                        .flex_1()
                         .text_color(muted)
-                        .child(if c.latest.is_some() {
-                            "No bump rules: tag only (no past bump commit to learn from)"
-                        } else {
-                            "First release: tag only"
-                        })
-                        .into_any_element()
-                } else {
-                    let files: Vec<String> = p.bump.edits.iter().map(|e| e.path.clone()).collect();
+                        .child("Release notes (Markdown)"),
+                )
+                .child(preview_chip),
+        );
+        match &self.notes_preview {
+            Some(doc) => out
+                .child(
                     div()
+                        .h(px(220.0))
+                        .flex()
+                        .border_1()
+                        .border_color(color(cx, T::Border))
+                        .child(doc.render(|_, _, _| {})),
+                )
+                .into_any_element(),
+            None => out.child(Textarea::new(&self.notes)).into_any_element(),
+        }
+    }
+
+    /// The bump of the selected row: each file's changed lines, the
+    /// template changes no rule covers, the old version left elsewhere.
+    fn render_bump(
+        c: &ReleaseCandidate,
+        p: &ReleasePreview,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let muted = color(cx, T::FgMuted);
+        let warn = color(cx, T::StatusWarning);
+        if c.rules.is_empty() {
+            return div()
+                .text_color(muted)
+                .child(if c.latest.is_some() {
+                    "No bump rules: tag only (no past bump commit to learn from; \
+                     \"Use as release template\" on a commit sets them)"
+                } else {
+                    "First release: tag only"
+                })
+                .into_any_element();
+        }
+        let removed = color(cx, T::DiffDelFg);
+        let added = color(cx, T::DiffAddFg);
+        let mono = mono_font(cx);
+        let mut out = div().flex().flex_col().gap_1();
+        if p.bump.edits.is_empty() {
+            out = out.child(div().text_color(warn).child("No file changes"));
+        }
+        for (edit, lines) in p.bump.edits.iter().zip(&p.bump.lines) {
+            let diff = lines.iter().flat_map(|l| {
+                let old = l.old.as_ref().map(|o| {
+                    div()
+                        .text_color(removed)
+                        .child(format!("{:>5} - {o}", l.line))
+                });
+                let new = div()
+                    .text_color(added)
+                    .child(format!("{:>5} + {}", l.line, l.new));
+                old.into_iter().chain(std::iter::once(new))
+            });
+            out = out.child(div().child(edit.path.clone())).child(
+                div()
+                    .font_family(mono.clone())
+                    .text_xs()
+                    .flex()
+                    .flex_col()
+                    .children(diff),
+            );
+        }
+        if !p.bump.unchanged.is_empty() {
+            out = out.child(
+                div()
+                    .text_color(warn)
+                    .child(format!("Unchanged: {}", p.bump.unchanged.join(", "))),
+            );
+        }
+        if !p.bump.unreadable.is_empty() {
+            out = out.child(div().text_color(muted).child(format!(
+                "Not in this repo: {}",
+                p.bump.unreadable.join(", ")
+            )));
+        }
+        if !p.leftovers.is_empty() {
+            out = out.child(
+                div()
+                    .text_color(warn)
+                    .child("The old version is still written here (no rule covers these files):"),
+            );
+            out =
+                out.child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_xs()
                         .flex()
                         .flex_col()
-                        .child(if files.is_empty() {
-                            div().text_color(warn).child("No file changes")
-                        } else {
-                            div().child(files.join(", "))
-                        })
-                        .children((!p.bump.unchanged.is_empty()).then(|| {
-                            div()
-                                .text_color(warn)
-                                .child(format!("Unchanged: {}", p.bump.unchanged.join(", ")))
-                        }))
-                        .children((!p.bump.unreadable.is_empty()).then(|| {
-                            div().text_color(muted).child(format!(
-                                "Not in this repo: {}",
-                                p.bump.unreadable.join(", ")
-                            ))
-                        }))
-                        .children(c.learned_from.as_ref().map(|from| {
-                            div().text_color(muted).child(format!(
-                                "Rules learned from {from}, saved to the project on release"
-                            ))
-                        }))
-                        .into_any_element()
-                };
-                out = out.child(field("Bump", bump, cx));
-                if !p.bump.edits.is_empty() {
-                    out = out.child(field("Commit", div().child(p.commit_message.clone()), cx));
-                }
-                let forge = match &c.forge {
-                    Ok(f) => format!("{} on {}", f.path, f.account.host),
-                    Err(e) => e.clone(),
-                };
-                out = out.child(field("Forge", div().text_color(muted).child(forge), cx));
-                if !c.has_upstream {
-                    out = out.child(
-                        div()
-                            .text_color(warn)
-                            .child("The branch has no upstream: released locally, not pushed"),
-                    );
-                }
-            }
+                        .children(p.leftovers.iter().map(|(path, l)| {
+                            div().child(format!("{path}:{}  {}", l.line, l.text))
+                        })),
+                );
         }
-        out.child(Textarea::new(&self.notes)).into_any_element()
+        if let Some(from) = &c.learned_from {
+            out = out.child(div().text_color(muted).child(format!(
+                "Rules learned from {from}, saved to the project on release"
+            )));
+        }
+        out = out.children(Self::render_unmatched(c, cx));
+        out.into_any_element()
+    }
+
+    /// The template changes no rule covers, for the user to decide.
+    fn render_unmatched(c: &ReleaseCandidate, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        if c.unmatched.is_empty() {
+            return None;
+        }
+        let muted = color(cx, T::FgMuted);
+        let warn = color(cx, T::StatusWarning);
+        let removed = color(cx, T::DiffDelFg);
+        let added = color(cx, T::DiffAddFg);
+        let mono = mono_font(cx);
+        let mut out = div().flex().flex_col().gap_1();
+        out = out.child(
+            div()
+                .text_color(warn)
+                .child("Changes of the template no rule covers, left as they are:"),
+        );
+        for u in &c.unmatched {
+            let lines = u
+                .removed
+                .iter()
+                .map(|l| div().text_color(removed).child(format!("- {l}")))
+                .chain(
+                    u.added
+                        .iter()
+                        .map(|l| div().text_color(added).child(format!("+ {l}"))),
+                );
+            out = out.child(div().child(u.file.clone())).child(
+                div()
+                    .font_family(mono.clone())
+                    .text_xs()
+                    .flex()
+                    .flex_col()
+                    .children(lines),
+            );
+        }
+        out = out.child(div().text_color(muted).child(
+            "Add a rule for them in archipel.toml ([[settings.release_bump]]) to bump them too",
+        ));
+        Some(out)
+    }
+
+    /// Shows the selected row's notes rendered, or back as text to edit.
+    fn toggle_notes_preview(&mut self, cx: &mut Context<Self>) {
+        if self.notes_preview.take().is_none() {
+            let text = self.notes.read(cx).value().to_string();
+            self.notes_preview = Some(MarkdownDoc::new(text, HashMap::new(), cx));
+        }
+        cx.notify();
     }
 
     /// Takes up the releases whose push or forge release failed.
@@ -759,6 +907,9 @@ impl ReleaseDialog {
 
 impl Render for ReleaseDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(doc) = &mut self.notes_preview {
+            doc.prepare(cx);
+        }
         let frame = dialog_frame("release", "New release", cx)
             .w(px(820.0))
             .max_h(px(760.0))
@@ -776,10 +927,19 @@ impl Render for ReleaseDialog {
             Some(Ok(rows)) => rows.iter().filter(|r| r.checked).count(),
             _ => 0,
         };
-        let label = match (self.busy, count) {
-            (true, _) => "Releasing…".to_owned(),
-            (false, 1) => "Release 1 repo".to_owned(),
-            (false, n) => format!("Release {n} repos"),
+        let repos = if count == 1 {
+            "1 repo".to_owned()
+        } else {
+            format!("{count} repos")
+        };
+        // Says what cannot be undone: the push, and the forge release.
+        let label = match (self.busy, self.push, self.forge) {
+            (true, _, _) => "Releasing…".to_owned(),
+            (false, false, _) => format!("Release {repos} (undoable)"),
+            (false, true, false) => format!("Release and push {repos} (push not undoable)"),
+            (false, true, true) => {
+                format!("Release, push and publish {repos} (not undoable)")
+            }
         };
         frame
             .child(body)
