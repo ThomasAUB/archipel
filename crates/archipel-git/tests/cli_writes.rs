@@ -11,8 +11,8 @@ use archipel_git::GitCli;
 use archipel_model::changes::ChangeKind;
 use archipel_model::ports::{
     BranchWriter, ChurnReader, CommitWriter, DiffReader, DiffSide, HistoryRewriter, IndexWriter,
-    RefReader, RefWriter, RemoteOps, RemoteReader, RemoteWriter, RepoCreator, StashReader,
-    StashWriter, StatusReader, TagWriter, TreeReader, WorktreeSnapshots,
+    RefReader, RefWriter, RemoteOps, RemoteReader, RemoteUrlScope, RemoteWriter, RepoCreator,
+    StashReader, StashWriter, StatusReader, TagWriter, TreeReader, WorktreeSnapshots,
 };
 use archipel_model::requests::{
     CheckoutTarget, CommitMode, CommitRequest, DeleteMode, FetchRequest, ForceMode, MergeMode,
@@ -345,29 +345,96 @@ fn stash_lifecycle() {
 #[test]
 fn set_remote_url_changes_or_adds_the_remote() {
     let (repo, path, cli) = setup();
-    let url = |name: &str| {
+    let remote = |name: &str| {
         cli.remotes(&path)
             .unwrap()
             .into_iter()
             .find(|r| r.name == name)
-            .map(|r| r.url)
+            .map(|r| (r.url, r.push_url))
     };
+    let both = RemoteUrlScope::Both;
     // No remote yet: it is added.
+    cli.set_remote_url(&path, "origin", "https://example.com/a.git", both)
+        .unwrap();
     assert_eq!(
-        cli.set_remote_url(&path, "origin", "https://example.com/a.git")
-            .unwrap(),
-        None
+        remote("origin"),
+        Some(("https://example.com/a.git".into(), None))
     );
-    assert_eq!(url("origin").as_deref(), Some("https://example.com/a.git"));
     // An existing one is changed, the others left alone.
     repo.git(&["remote", "add", "fork", "https://example.com/f.git"])
         .unwrap();
-    cli.set_remote_url(&path, "origin", "git@example.com:b.git")
+    cli.set_remote_url(&path, "origin", "git@example.com:b.git", both)
         .unwrap();
-    assert_eq!(url("origin").as_deref(), Some("git@example.com:b.git"));
-    assert_eq!(url("fork").as_deref(), Some("https://example.com/f.git"));
+    assert_eq!(
+        remote("origin"),
+        Some(("git@example.com:b.git".into(), None))
+    );
+    assert_eq!(
+        remote("fork"),
+        Some(("https://example.com/f.git".into(), None))
+    );
     assert_eq!(cli.remotes(&path).unwrap().len(), 2);
-    // A separate push URL stays, and is reported.
+}
+
+#[test]
+fn set_remote_url_changes_the_fetch_and_push_urls_independently() {
+    let (repo, path, cli) = setup();
+    let remote = || {
+        cli.remotes(&path)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == "origin")
+            .map(|r| (r.url, r.push_url))
+            .unwrap()
+    };
+    let pair = |fetch: &str, push: Option<&str>| (fetch.to_owned(), push.map(str::to_owned));
+    repo.git(&["remote", "add", "origin", "https://example.com/a.git"])
+        .unwrap();
+    // Fetch only: pushes keep going to the old URL.
+    cli.set_remote_url(
+        &path,
+        "origin",
+        "https://example.com/b.git",
+        RemoteUrlScope::Fetch,
+    )
+    .unwrap();
+    assert_eq!(
+        remote(),
+        pair(
+            "https://example.com/b.git",
+            Some("https://example.com/a.git")
+        )
+    );
+    // Push only: fetches keep their URL.
+    cli.set_remote_url(
+        &path,
+        "origin",
+        "https://example.com/p.git",
+        RemoteUrlScope::Push,
+    )
+    .unwrap();
+    assert_eq!(
+        remote(),
+        pair(
+            "https://example.com/b.git",
+            Some("https://example.com/p.git")
+        )
+    );
+    // Git pushes there.
+    let push = repo
+        .git(&["remote", "get-url", "--push", "origin"])
+        .unwrap();
+    assert_eq!(push.trim(), "https://example.com/p.git");
+    // A push URL equal to the fetch URL is dropped.
+    cli.set_remote_url(
+        &path,
+        "origin",
+        "https://example.com/b.git",
+        RemoteUrlScope::Push,
+    )
+    .unwrap();
+    assert_eq!(remote(), pair("https://example.com/b.git", None));
+    // Both: one URL, any separate push URL dropped.
     repo.git(&[
         "remote",
         "set-url",
@@ -376,13 +443,18 @@ fn set_remote_url_changes_or_adds_the_remote() {
         "https://example.com/p.git",
     ])
     .unwrap();
-    assert_eq!(
-        cli.set_remote_url(&path, "origin", "https://example.com/c.git")
-            .unwrap()
-            .as_deref(),
-        Some("https://example.com/p.git")
-    );
-    assert_eq!(url("origin").as_deref(), Some("https://example.com/c.git"));
+    cli.set_remote_url(
+        &path,
+        "origin",
+        "https://example.com/c.git",
+        RemoteUrlScope::Both,
+    )
+    .unwrap();
+    assert_eq!(remote(), pair("https://example.com/c.git", None));
+    let push = repo
+        .git(&["remote", "get-url", "--push", "origin"])
+        .unwrap();
+    assert_eq!(push.trim(), "https://example.com/c.git");
 }
 
 #[test]

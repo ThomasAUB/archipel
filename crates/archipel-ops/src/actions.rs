@@ -8,9 +8,9 @@ use archipel_model::journal::{BatchId, OperationKind, StashRecord};
 use archipel_model::ports::{
     BranchWriter, CommitWriter, ConflictResolver, FileHistoryReader, HistoryReader,
     HistoryRewriter, IndexWriter, LocalFilesCopier, MergeForecaster, MergeToolLauncher, RefReader,
-    RefWriter, RemoteOps, RemoteReader, RemoteWriter, RepoCreator, StashReader, StashWriter,
-    StatusReader, SubmoduleReader, SubmoduleWriter, TagWriter, TreeReader, WorktreeFiles,
-    WorktreeReader, WorktreeSnapshots, WorktreeWriter,
+    RefWriter, RemoteOps, RemoteReader, RemoteUrlScope, RemoteWriter, RepoCreator, StashReader,
+    StashWriter, StatusReader, SubmoduleReader, SubmoduleWriter, TagWriter, TreeReader,
+    WorktreeFiles, WorktreeReader, WorktreeSnapshots, WorktreeWriter,
 };
 use archipel_model::requests::{
     CheckoutTarget, CommitMode, CommitRequest, DeleteMode, FetchRequest, MergeMode, PatchDirection,
@@ -674,17 +674,20 @@ impl RepoActions {
         Ok(self.git.branches.set_upstream(repo, branch, upstream)?)
     }
 
-    /// Points remote `name` at `url`, adding the remote when missing
-    /// (configuration only, not journaled). Returns the separate push URL
-    /// left in place, if any.
+    /// Points the `scope` URL(s) of remote `name` at `url`, adding the
+    /// remote when missing (configuration only, not journaled).
     pub fn set_remote_url(
         &self,
         repo: &RepoPath,
         name: &str,
         url: &str,
-    ) -> Result<Option<String>, OpError> {
+        scope: RemoteUrlScope,
+    ) -> Result<(), OpError> {
         check_remote_url(name, url)?;
-        Ok(self.git.remote_writer.set_remote_url(repo, name, url)?)
+        Ok(self
+            .git
+            .remote_writer
+            .set_remote_url(repo, name, url, scope)?)
     }
 
     /// Creates a tag.

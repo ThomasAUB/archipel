@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use archipel_app::dashboard::DashboardRow;
 use archipel_app::{App, AppEvent, Command, Extensions, NewSetRequest, Services, SetMemberPlan};
 use archipel_model::journal::HeadRef;
-use archipel_model::ports::{ProjectSource, Scope};
+use archipel_model::ports::{ProjectSource, RemoteUrlScope, Scope};
 use archipel_model::project::{ProjectDef, ProjectLocation, RepoEntry};
 use archipel_model::settings::Settings;
 use archipel_model::testing::{
@@ -263,6 +263,7 @@ fn a_remote_url_set_from_a_worktree_row_changes_its_repo() {
             repo: feat.id,
             remote: "origin".into(),
             url: " https://example.com/r0.git ".into(),
+            scope: RemoteUrlScope::Both,
         })
         .unwrap();
     wait_until(&e.app, "set", |_| {
@@ -280,6 +281,26 @@ fn a_remote_url_set_from_a_worktree_row_changes_its_repo() {
     let remotes = e.app.remotes(feat.id).unwrap();
     assert_eq!(remotes.len(), 1);
     assert_eq!(remotes[0].url, "https://example.com/r0.git");
+    assert_eq!(remotes[0].push_url, None);
+
+    // The push URL alone: fetches keep their URL.
+    e.app
+        .dispatch(Command::SetRemoteUrl {
+            repo: feat.id,
+            remote: "origin".into(),
+            url: "https://example.com/push.git".into(),
+            scope: RemoteUrlScope::Push,
+        })
+        .unwrap();
+    wait_until(&e.app, "set push", |_| {
+        e.git.calls().iter().any(|c| c.detail.ends_with("(Push)"))
+    });
+    let remotes = e.app.remotes(feat.id).unwrap();
+    assert_eq!(remotes[0].url, "https://example.com/r0.git");
+    assert_eq!(
+        remotes[0].push_url.as_deref(),
+        Some("https://example.com/push.git")
+    );
 }
 
 #[test]

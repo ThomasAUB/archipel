@@ -60,8 +60,31 @@ pub trait RefReader: Send + Sync {
 pub struct RemoteInfo {
     /// Remote name (`origin`).
     pub name: String,
-    /// Fetch URL.
+    /// Fetch URL (`remote.<name>.url`), also the push URL unless
+    /// [`Self::push_url`] is set.
     pub url: String,
+    /// Separate push URL (`remote.<name>.pushurl`), if any.
+    pub push_url: Option<String>,
+}
+
+impl RemoteInfo {
+    /// Where pushes go: the separate push URL, else the fetch URL.
+    #[must_use]
+    pub fn effective_push_url(&self) -> &str {
+        self.push_url.as_deref().unwrap_or(&self.url)
+    }
+}
+
+/// Which URL of a remote a change sets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RemoteUrlScope {
+    /// Fetch and push: the fetch URL, any separate push URL dropped.
+    #[default]
+    Both,
+    /// Fetch only: pushes keep going where they went.
+    Fetch,
+    /// Push only (`remote.<name>.pushurl`): fetches keep their URL.
+    Push,
 }
 
 /// Reads remote configuration.
@@ -72,15 +95,16 @@ pub trait RemoteReader: Send + Sync {
 
 /// Writes remote configuration (no network).
 pub trait RemoteWriter: Send + Sync {
-    /// Points remote `name` at `url`, adding the remote when it does not
-    /// exist. Returns the separate push URL (`remote.<name>.pushurl`) left
-    /// in place, if any: pushes still go there.
+    /// Points the `scope` URL(s) of remote `name` at `url`, adding the
+    /// remote (fetch and push URL) when it does not exist. A push URL
+    /// equal to the fetch URL is dropped: pushes then follow the fetch URL.
     fn set_remote_url(
         &self,
         repo: &RepoPath,
         name: &str,
         url: &str,
-    ) -> Result<Option<String>, GitError>;
+        scope: RemoteUrlScope,
+    ) -> Result<(), GitError>;
 }
 
 /// Reads the commit history in a streamed, bounded-memory way.

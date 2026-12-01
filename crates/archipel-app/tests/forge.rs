@@ -189,6 +189,7 @@ fn fake_repos(dir: &std::path::Path, git: &FakeGit) -> Vec<RepoPath> {
                 r.remotes = vec![RemoteInfo {
                     name: "origin".into(),
                     url: (*url).into(),
+                    push_url: None,
                 }];
                 r.branches = vec![BranchInfo {
                     name: if i == 1 {
@@ -726,6 +727,7 @@ fn pull_requests_across_repos_are_linked() {
         r.remotes = vec![RemoteInfo {
             name: "origin".into(),
             url: "git@github.com:acme/r3.git".into(),
+            push_url: None,
         }];
     });
     e.app.add_repos(std::slice::from_ref(&extra)).unwrap();
@@ -1079,6 +1081,7 @@ fn ci_registered_after_a_pull_request_is_opened_shows() {
         r.remotes = vec![RemoteInfo {
             name: "origin".into(),
             url: "git@github.com:acme/r3.git".into(),
+            push_url: None,
         }];
     });
     e.app.add_repos(std::slice::from_ref(&extra)).unwrap();
@@ -1536,6 +1539,7 @@ fn pull_requests_are_assigned_when_opened() {
         r.remotes = vec![RemoteInfo {
             name: "origin".into(),
             url: "git@github.com:acme/r3.git".into(),
+            push_url: None,
         }];
     });
     e.app.add_repos(std::slice::from_ref(&extra)).unwrap();
