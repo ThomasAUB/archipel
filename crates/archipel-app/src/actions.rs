@@ -583,6 +583,11 @@ impl ActionRegistry {
             with_project,
             |_| Some(Command::ToggleShowHidden),
         )));
+        r.register(ui(
+            "graph.toggle_reflog",
+            "Show / don't show the reflog in the graph",
+            with_project,
+        ));
         r.register(Arc::new(SimpleAction::new(
             "repos.unhide_all",
             "Unhide every repo",

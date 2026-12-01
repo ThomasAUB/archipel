@@ -1,12 +1,14 @@
 //! Refs and stashes with `gix`.
 
+use std::collections::HashSet;
+
 use archipel_model::journal::{HeadRef, RefSnapshot};
 use archipel_model::ports::{RefReader, StashReader};
 use archipel_model::refs::{BranchInfo, RefKind, RefTip, StashEntry, TagInfo};
 use archipel_model::{GitError, Oid, RepoPath, Timestamp, Upstream};
 use gix::bstr::ByteSlice;
 
-use super::{GixReader, backend, count_exclusive, to_oid};
+use super::{GixReader, backend, count_exclusive, to_gix, to_oid};
 
 fn commit_time(repo: &gix::Repository, id: gix::ObjectId) -> Timestamp {
     repo.find_commit(id)
@@ -150,6 +152,55 @@ impl RefReader for GixReader {
             });
         }
         Ok(tips)
+    }
+
+    fn reflog_tips(&self, path: &RepoPath, tips: &[RefTip]) -> Result<Vec<RefTip>, GitError> {
+        let repo = self.open(path)?;
+        let Some(head) = repo.try_find_reference("HEAD").map_err(backend)? else {
+            return Ok(Vec::new());
+        };
+        let mut platform = head.log_iter();
+        let Some(log) = platform.rev().map_err(backend)? else {
+            return Ok(Vec::new());
+        };
+        // Each commit once, at its most recent entry (`HEAD@{n}`).
+        let mut entries: Vec<(usize, gix::ObjectId)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (n, line) in log.enumerate() {
+            let id = line.map_err(backend)?.new_oid;
+            if !id.is_null() && seen.insert(id) && repo.find_commit(id).is_ok() {
+                entries.push((n, id));
+            }
+        }
+        let hidden = tips
+            .iter()
+            .filter(|t| !matches!(t.kind, RefKind::Stash | RefKind::Reflog))
+            .map(|t| to_gix(t.target))
+            .collect::<Result<Vec<_>, _>>()?;
+        // What only the reflog reaches, and which of it has a child there.
+        let mut lost = HashSet::new();
+        let mut parents = HashSet::new();
+        let walk = repo
+            .rev_walk(entries.iter().map(|(_, id)| *id))
+            .with_hidden(hidden)
+            .all()
+            .map_err(backend)?;
+        for info in walk {
+            let info = info.map_err(backend)?;
+            parents.extend(info.parent_ids().map(gix::Id::detach));
+            lost.insert(info.id);
+        }
+        entries
+            .into_iter()
+            .filter(|(_, id)| lost.contains(id) && !parents.contains(id))
+            .map(|(n, id)| {
+                Ok(RefTip {
+                    name: format!("HEAD@{{{n}}}"),
+                    kind: RefKind::Reflog,
+                    target: to_oid(id)?,
+                })
+            })
+            .collect()
     }
 
     fn resolve(&self, path: &RepoPath, rev: &str) -> Result<Option<Oid>, GitError> {

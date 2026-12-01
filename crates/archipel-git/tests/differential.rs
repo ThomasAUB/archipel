@@ -430,3 +430,47 @@ fn range_commits_are_what_the_range_diff_holds() {
         (sorted(vec![s1, s2]), vec![two])
     );
 }
+
+#[test]
+fn reflog_tips_are_the_lost_lines_of_history() {
+    let repo = archipel_fixtures::TestRepo::new().unwrap();
+    let dir = repo.path();
+    let commit = |at: i64, text: &str, extra: &[&str]| {
+        repo.write("a.txt", text).unwrap();
+        git_at(dir, at, &["add", "-A"]);
+        let mut args = vec!["commit", "-q", "-m", text];
+        args.extend_from_slice(extra);
+        git_at(dir, at, &args);
+    };
+    commit(1_000, "one", &[]);
+    commit(2_000, "two", &[]);
+    commit(3_000, "three", &[]);
+    let three = GixReader::default()
+        .resolve(&RepoPath::new(dir), "HEAD")
+        .unwrap()
+        .unwrap();
+    // Reset away `two` and `three`, then amend `four` away.
+    git_at(dir, 4_000, &["reset", "-q", "--hard", "HEAD~2"]);
+    commit(5_000, "four", &[]);
+    let path = RepoPath::new(dir);
+    let gix = GixReader::default();
+    let four = gix.resolve(&path, "HEAD").unwrap().unwrap();
+    commit(6_000, "four again", &["--amend"]);
+
+    let tips = gix.ref_tips(&path).unwrap();
+    let lost: Vec<(String, archipel_model::Oid)> = gix
+        .reflog_tips(&path, &tips)
+        .unwrap()
+        .into_iter()
+        .inspect(|t| assert_eq!(t.kind, archipel_model::refs::RefKind::Reflog))
+        .map(|t| (t.name, t.target))
+        .collect();
+    // `two` is under `three`; `one` is still on `main`.
+    assert_eq!(
+        lost,
+        [
+            ("HEAD@{1}".to_owned(), four),
+            ("HEAD@{3}".to_owned(), three)
+        ]
+    );
+}

@@ -66,6 +66,9 @@ pub enum RefKind {
     Tag,
     /// Stash.
     Stash,
+    /// A commit only `HEAD`'s reflog still reaches (`HEAD@{n}`, the most
+    /// recent entry on it): shown when the graph shows the reflog.
+    Reflog,
 }
 
 /// A named ref and the commit it points to.

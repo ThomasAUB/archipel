@@ -178,6 +178,9 @@ pub struct UiState {
     pub show_hidden: bool,
     /// Show the repo dependency tree instead of the flat list (spec §9).
     pub show_dependency_tree: bool,
+    /// Show in the commit graphs the commits only `HEAD`'s reflog still
+    /// reaches (reset away, amended, on deleted branches).
+    pub show_reflog: bool,
     /// Collapsed nodes of the dependency tree (absolute paths).
     pub collapsed_nodes: Vec<String>,
     /// Collapsed category groups of the sidebar (spec §1); the empty name
@@ -341,6 +344,7 @@ impl Default for UiState {
             hidden_repos: Vec::new(),
             show_hidden: false,
             show_dependency_tree: false,
+            show_reflog: false,
             collapsed_nodes: Vec::new(),
             collapsed_categories: Vec::new(),
             collapsed_ref_sections: Vec::new(),

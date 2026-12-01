@@ -79,6 +79,16 @@ impl Workspace {
         }
     }
 
+    /// Shows or hides the reflog's lost commits in the commit graphs, then
+    /// reloads the graph of every open repo view.
+    fn toggle_reflog(&mut self, cx: &mut Context<Self>) {
+        self.core
+            .update_ui_state(|ui| ui.show_reflog = !ui.show_reflog);
+        for view in self.repo_views.values() {
+            view.update(cx, crate::repo_view::RepoView::load_graph);
+        }
+    }
+
     fn run_ui_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             "palette.projects" => self.open_palette(PaletteKind::Projects, window, cx),
@@ -96,6 +106,7 @@ impl Workspace {
                 self.open_stats_in_focus(window, cx);
             }
             "settings.merge_tool" => self.choose_merge_tool(window, cx),
+            "graph.toggle_reflog" => self.toggle_reflog(cx),
             "repo.add_submodule" => {
                 if let Some(id) = self.core.action_context().target_repo() {
                     self.open_palette(PaletteKind::SubmoduleUrl(id), window, cx);

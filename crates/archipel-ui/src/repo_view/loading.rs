@@ -58,7 +58,8 @@ impl RefsState {
 }
 
 impl RepoView {
-    pub(super) fn load_graph(&mut self, cx: &mut Context<Self>) {
+    /// (Re)opens the commit graph, with the reflog when the UI state says so.
+    pub(crate) fn load_graph(&mut self, cx: &mut Context<Self>) {
         let mut graph = self.core.history_view();
         let path = self.path.clone();
         let run = self.loads.graph.begin();
