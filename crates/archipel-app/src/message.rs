@@ -386,23 +386,34 @@ pub(crate) fn is_generated(subject: &str) -> bool {
         .any(|p| subject.starts_with(p))
 }
 
-/// Whether most of these recent commit `subjects` (newest first) follow
-/// the convention with one of `types`. Merges and other subjects git
-/// writes are left out; fewer than 3 commits left are not enough to tell.
+/// How many of the latest commits in a row must follow the convention for
+/// a repo to count as following it, whatever its older history.
+const CONVENTION_STREAK: usize = 3;
+
+/// Whether these recent commit `subjects` (newest first) follow the
+/// convention with one of `types`: the latest [`CONVENTION_STREAK`] do (a
+/// repo that just adopted it), or most of them do. Merges and other
+/// subjects git writes are left out; fewer than 3 commits left are not
+/// enough to tell.
 #[must_use]
 pub fn follows_convention<S: AsRef<str>>(subjects: &[S], types: &[String]) -> bool {
-    let (mut total, mut conventional) = (0usize, 0usize);
+    let (mut total, mut conventional, mut streak) = (0usize, 0usize, 0usize);
     for s in subjects
         .iter()
         .map(AsRef::as_ref)
         .filter(|s| !is_generated(s))
     {
-        total += 1;
-        if parse_header(s).is_some_and(|h| h.spaced && types.iter().any(|t| t == h.kind)) {
+        let follows =
+            parse_header(s).is_some_and(|h| h.spaced && types.iter().any(|t| t == h.kind));
+        if follows {
             conventional += 1;
+            if streak == total {
+                streak += 1;
+            }
         }
+        total += 1;
     }
-    total >= 3 && conventional * 2 > total
+    streak >= CONVENTION_STREAK || (total >= 3 && conventional * 2 > total)
 }
 
 /// The scopes used in these commit `subjects` (newest first), the most
@@ -650,6 +661,17 @@ mod tests {
         let no = ["feat: a", "add b", "Fix c", "docs: d"];
         assert!(!follows_convention(&no, &t));
         assert!(!follows_convention(&["feat: a", "fix: b"], &t));
+    }
+
+    #[test]
+    fn the_convention_is_detected_from_the_latest_commits_in_a_row() {
+        let t = types();
+        let mut adopted = vec!["feat: a", "Merge branch 'x'", "fix(ui): b", "docs: c"];
+        adopted.extend(["add d"; 20]);
+        assert!(follows_convention(&adopted, &t));
+        let mut broken = vec!["feat: a", "fix(ui): b", "add c", "docs: d"];
+        broken.extend(["add e"; 20]);
+        assert!(!follows_convention(&broken, &t));
     }
 
     #[test]
