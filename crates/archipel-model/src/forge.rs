@@ -422,6 +422,32 @@ pub enum CloseReason {
     NotPlanned,
 }
 
+/// A release to create on a forge, for a tag already pushed (issue #142).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReleaseDraft {
+    /// The tag it is made for (`v1.2.0`).
+    pub tag: String,
+    /// Title (`v1.2.0`).
+    pub name: String,
+    /// Release notes (Markdown).
+    pub notes: String,
+    /// A draft, published by hand later (GitHub; GitLab publishes it).
+    pub draft: bool,
+    /// Marked as a pre-release (GitHub; ignored by GitLab).
+    pub prerelease: bool,
+}
+
+/// A release created on a forge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseRef {
+    /// What the forge deletes it by: GitHub's release id, GitLab's tag.
+    pub id: String,
+    /// Web page.
+    pub url: String,
+    /// Whether the forge kept it as a draft.
+    pub draft: bool,
+}
+
 /// A published release of Archipel (update check).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {

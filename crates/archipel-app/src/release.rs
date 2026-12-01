@@ -561,5 +561,23 @@ pub fn release_request(
     }
 }
 
+/// The forge release of `tag`: titled by the tag, a draft when the
+/// project says so, a pre-release for a pre-release version.
+#[must_use]
+pub fn forge_release_draft(
+    settings: &ProjectSettings,
+    version: &Version,
+    tag: &str,
+    notes: &str,
+) -> archipel_model::forge::ReleaseDraft {
+    archipel_model::forge::ReleaseDraft {
+        tag: tag.to_owned(),
+        name: tag.to_owned(),
+        notes: notes.to_owned(),
+        draft: settings.release_draft,
+        prerelease: version.is_prerelease(),
+    }
+}
+
 #[cfg(test)]
 mod tests;

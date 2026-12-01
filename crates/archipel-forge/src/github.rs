@@ -4,16 +4,19 @@ use archipel_model::ForgeError;
 use archipel_model::forge::{
     AutoMergeReport, CiJob, CiJobState, CiRun, CloseReason, ForgeKind, Issue, IssueChoices,
     IssueDraft, IssueRef, MergeMethod, MergeOptions, MergeReport, MergeState, Namespace,
-    NamespaceKind, NewRemoteRepo, PullRequestDraft, PullRequestRef, PullRequestStatus, RemoteRepo,
-    ReviewState, overall_ci_state,
+    NamespaceKind, NewRemoteRepo, PullRequestDraft, PullRequestRef, PullRequestStatus,
+    ReleaseDraft, ReleaseRef, RemoteRepo, ReviewState, overall_ci_state,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::http::{
-    Api, Auth, Method, encode, encode_path, optional, parse_time, permission, scoped,
+    Api, Auth, Method, already_released, encode, encode_path, optional, parse_time, permission,
+    scoped,
 };
-use crate::provider::{CiApi, DirectoryApi, Endpoint, ForgeApi, IssueApi, PullRequestApi};
+use crate::provider::{
+    CiApi, DirectoryApi, Endpoint, ForgeApi, IssueApi, PullRequestApi, ReleaseApi,
+};
 
 /// The GitHub provider.
 pub struct GitHub;
@@ -264,6 +267,19 @@ fn issues_disabled<T>(result: Result<T, ForgeError>, repo: &str) -> Result<T, Fo
         ))),
         other => other,
     }
+}
+
+/// What a token needs to create or delete a release.
+const RELEASE_SCOPE: &str = "the token needs the repo scope (public_repo for a public \
+                             repository) on a classic token, or Contents: read and write on a \
+                             fine-grained token";
+
+#[derive(Deserialize)]
+struct CreatedRelease {
+    id: u64,
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
 }
 
 /// What a token needs to create a repository.
@@ -932,6 +948,61 @@ impl IssueApi for GitHub {
             ),
             "reopen the issue",
             ISSUE_SCOPE,
+        )
+    }
+}
+
+impl ReleaseApi for GitHub {
+    /// GitHub would make a missing tag itself, on the default branch: the
+    /// release flow pushes the tag first.
+    fn create_release(
+        &self,
+        at: &Endpoint,
+        repo: &str,
+        draft: &ReleaseDraft,
+    ) -> Result<ReleaseRef, ForgeError> {
+        let body = json!({
+            "tag_name": draft.tag,
+            "name": draft.name,
+            "body": draft.notes,
+            "draft": draft.draft,
+            "prerelease": draft.prerelease,
+        });
+        let created: CreatedRelease = scoped(
+            api(at).write(
+                Method::Post,
+                &format!("/repos/{}/releases", encode_path(repo)),
+                body,
+                &format!("repository {repo}"),
+            ),
+            "create a release",
+            RELEASE_SCOPE,
+        )
+        .map_err(|e| already_released(e, 422, repo, &draft.tag))?;
+        Ok(ReleaseRef {
+            id: created.id.to_string(),
+            url: created.html_url,
+            draft: created.draft,
+        })
+    }
+
+    fn delete_release(
+        &self,
+        at: &Endpoint,
+        repo: &str,
+        release: &ReleaseRef,
+    ) -> Result<(), ForgeError> {
+        scoped(
+            api(at).delete(
+                &format!(
+                    "/repos/{}/releases/{}",
+                    encode_path(repo),
+                    encode(&release.id)
+                ),
+                &format!("release {} of {repo}", release.id),
+            ),
+            "delete a release",
+            RELEASE_SCOPE,
         )
     }
 }

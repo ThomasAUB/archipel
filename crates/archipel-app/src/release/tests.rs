@@ -296,3 +296,19 @@ fn reads_the_release_settings() {
     settings.release_notes_template = Some("{notes}\nFooter".into());
     assert_eq!(notes_frame(&settings), (None, Some("\nFooter")));
 }
+
+#[test]
+fn the_forge_release_follows_the_settings_and_version() {
+    use archipel_model::project::ProjectSettings;
+
+    let mut settings = ProjectSettings::default();
+    let draft = forge_release_draft(&settings, &v("1.2.0"), "v1.2.0", "notes");
+    assert_eq!(
+        (draft.name.as_str(), draft.draft, draft.prerelease),
+        ("v1.2.0", false, false)
+    );
+    settings.release_draft = true;
+    let draft = forge_release_draft(&settings, &v("2.0.0-rc.1"), "v2.0.0-rc.1", "notes");
+    assert!(draft.draft && draft.prerelease);
+    assert_eq!(draft.notes, "notes");
+}

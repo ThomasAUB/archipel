@@ -541,6 +541,22 @@ pub fn scoped<T>(result: Result<T, ForgeError>, action: &str, hint: &str) -> Res
     })
 }
 
+/// The error of creating a release of `tag` that `repo` already has: the
+/// forge answers `status` (GitHub 422, GitLab 409) with a generic message.
+#[must_use]
+pub fn already_released(error: ForgeError, status: u16, repo: &str, tag: &str) -> ForgeError {
+    match error {
+        ForgeError::Http {
+            host, status: s, ..
+        } if s == status => ForgeError::Http {
+            host,
+            status,
+            message: format!("{repo} already has a release of {tag}"),
+        },
+        e => e,
+    }
+}
+
 /// When a rate-limited forge accepts calls again: `retry-after` (seconds),
 /// else the reset time of the limit (GitHub `x-ratelimit-reset`, GitLab
 /// `ratelimit-reset`, epoch seconds).

@@ -12,11 +12,11 @@ use archipel_model::ForgeError;
 use archipel_model::forge::{
     CiJob, CiJobState, CiRun, CiState, CloseReason, ForgeAccount, ForgeKind, ForgeRepo, ForgeToken,
     IssueDraft, MergeMethod, MergeOptions, MergeState, Namespace, NamespaceKind, NewRemoteRepo,
-    PullRequestDraft, ReviewState,
+    PullRequestDraft, ReleaseDraft, ReleaseRef, ReviewState,
 };
 use archipel_model::ports::{
     CiReader, CiWriter, CredentialStore, ForgeDirectory, ForgeSignIn, IssueReader, IssueWriter,
-    PullRequestReader, PullRequestWriter,
+    PullRequestReader, PullRequestWriter, ReleaseWriter,
 };
 use archipel_model::testing::InMemoryCredentials;
 use serde_json::json;
@@ -1845,4 +1845,141 @@ fn pull_requests_read_their_assignees() {
     let c = client(&http, &["git.corp.example"]);
     let open = c.open_pull_requests(&gitlab_repo()).unwrap();
     assert_eq!(open[0].assignees, vec!["ann".to_owned(), "bob".to_owned()]);
+}
+
+fn release_draft() -> ReleaseDraft {
+    ReleaseDraft {
+        tag: "v1.2.0".into(),
+        name: "v1.2.0".into(),
+        notes: "## Features\n\n- things".into(),
+        draft: true,
+        prerelease: false,
+    }
+}
+
+#[test]
+fn github_creates_and_deletes_releases() {
+    let http = Arc::new(FakeHttp::default());
+    http.on(
+        Method::Post,
+        "/repos/octo/app/releases",
+        201,
+        json!({"id": 99, "html_url": "https://github.com/octo/app/releases/tag/v1.2.0",
+               "draft": true}),
+    );
+    http.on(
+        Method::Delete,
+        "/repos/octo/app/releases/99",
+        204,
+        json!(null),
+    );
+    let c = client(&http, &["github.com"]);
+    let repo = github_repo();
+    let created = c.create_release(&repo, &release_draft()).unwrap();
+    assert_eq!(
+        created,
+        ReleaseRef {
+            id: "99".into(),
+            url: "https://github.com/octo/app/releases/tag/v1.2.0".into(),
+            draft: true,
+        }
+    );
+    let sent = http.seen();
+    assert_eq!(
+        sent[0].url,
+        "https://api.github.com/repos/octo/app/releases"
+    );
+    assert_eq!(
+        body(&sent[0]),
+        json!({"tag_name": "v1.2.0", "name": "v1.2.0", "body": "## Features\n\n- things",
+               "draft": true, "prerelease": false})
+    );
+    c.delete_release(&repo, &created).unwrap();
+    assert_eq!(
+        http.seen()[1].url,
+        "https://api.github.com/repos/octo/app/releases/99"
+    );
+}
+
+#[test]
+fn github_release_failures_say_why() {
+    let http = Arc::new(FakeHttp::default());
+    http.on(
+        Method::Post,
+        "/repos/octo/app/releases",
+        422,
+        json!({"message": "Validation Failed"}),
+    );
+    let c = client(&http, &["github.com"]);
+    let err = c
+        .create_release(&github_repo(), &release_draft())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("already has a release of v1.2.0"),
+        "{err}"
+    );
+
+    let http = Arc::new(FakeHttp::default());
+    http.on(
+        Method::Post,
+        "/repos/octo/app/releases",
+        403,
+        json!({"message": "Resource not accessible by integration"}),
+    );
+    let c = client(&http, &["github.com"]);
+    let err = c
+        .create_release(&github_repo(), &release_draft())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Contents: read and write"),
+        "{err}"
+    );
+}
+
+#[test]
+fn gitlab_creates_published_releases_and_deletes_them_by_tag() {
+    let http = Arc::new(FakeHttp::default());
+    http.on(
+        Method::Post,
+        "/projects/team%2Fsub%2Fapp/releases",
+        201,
+        json!({"tag_name": "v1.2.0",
+               "_links": {"self": "https://git.corp.example/team/sub/app/-/releases/v1.2.0"}}),
+    );
+    http.on(
+        Method::Delete,
+        "/projects/team%2Fsub%2Fapp/releases/v1.2.0",
+        200,
+        json!({}),
+    );
+    let c = client(&http, &["git.corp.example"]);
+    let repo = gitlab_repo();
+    let created = c.create_release(&repo, &release_draft()).unwrap();
+    assert_eq!(created.id, "v1.2.0");
+    assert_eq!(
+        created.url,
+        "https://git.corp.example/team/sub/app/-/releases/v1.2.0"
+    );
+    assert!(!created.draft, "GitLab has no draft releases");
+    assert_eq!(
+        body(&http.seen()[0]),
+        json!({"tag_name": "v1.2.0", "name": "v1.2.0",
+               "description": "## Features\n\n- things"})
+    );
+    c.delete_release(&repo, &created).unwrap();
+    assert_eq!(http.seen()[1].method, Method::Delete);
+
+    let http = Arc::new(FakeHttp::default());
+    http.on(
+        Method::Post,
+        "/releases",
+        409,
+        json!({"message": "Release already exists"}),
+    );
+    let c = client(&http, &["git.corp.example"]);
+    let err = c.create_release(&repo, &release_draft()).unwrap_err();
+    assert!(
+        err.to_string().contains("already has a release of v1.2.0"),
+        "{err}"
+    );
 }

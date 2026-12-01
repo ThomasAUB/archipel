@@ -10,11 +10,11 @@ use crate::forge::{
     AutoMergeReport, CiJob, CiJobLog, CiRun, CloseReason, ForgeAccount, ForgeKind, ForgeRepo,
     ForgeToken, Issue, IssueChoices, IssueDraft, IssueRef, MergeOptions, MergeReport, MergeState,
     Namespace, NamespaceKind, NewRemoteRepo, PullRequestDraft, PullRequestRef, PullRequestStatus,
-    Release, RemoteRepo, ReviewState,
+    Release, ReleaseDraft, ReleaseRef, RemoteRepo, ReviewState,
 };
 use crate::ports::{
     CiReader, CiWriter, CredentialStore, ForgeAccountStore, ForgeDirectory, ForgeSignIn,
-    IssueReader, IssueWriter, PullRequestReader, PullRequestWriter, ReleaseFeed,
+    IssueReader, IssueWriter, PullRequestReader, PullRequestWriter, ReleaseFeed, ReleaseWriter,
 };
 
 /// A pull request created through the fake.
@@ -83,6 +83,8 @@ struct ForgeState {
     /// Repo paths with issues disabled.
     no_issues: Vec<String>,
     repos: HashMap<String, Vec<RemoteRepo>>,
+    /// `(repo path, draft)` of every release still on the forge.
+    releases: Vec<(String, ReleaseDraft)>,
     hosts: HashMap<String, FakeHost>,
     /// Repo paths whose calls fail.
     failing: HashMap<String, ForgeError>,
@@ -232,6 +234,12 @@ impl FakeForge {
     }
 
     /// Fails when `repo` fails or has issues disabled.
+    /// The releases on the forge, as `(repo path, draft)`.
+    #[must_use]
+    pub fn releases(&self) -> Vec<(String, ReleaseDraft)> {
+        lock(&self.state).releases.clone()
+    }
+
     fn check_issues(&self, repo: &ForgeRepo) -> Result<(), ForgeError> {
         self.check(repo)?;
         if lock(&self.state).no_issues.contains(&repo.path) {
@@ -582,6 +590,44 @@ impl FakeForge {
                 host: repo.account.host.clone(),
                 what: format!("issue {number}"),
             })
+    }
+}
+
+impl ReleaseWriter for FakeForge {
+    fn create_release(
+        &self,
+        repo: &ForgeRepo,
+        draft: &ReleaseDraft,
+    ) -> Result<ReleaseRef, ForgeError> {
+        self.check(repo)?;
+        let mut s = lock(&self.state);
+        if s.releases
+            .iter()
+            .any(|(r, d)| *r == repo.path && d.tag == draft.tag)
+        {
+            return Err(ForgeError::Http {
+                host: repo.account.host.clone(),
+                status: 422,
+                message: format!("a release of {} already exists", draft.tag),
+            });
+        }
+        s.releases.push((repo.path.clone(), draft.clone()));
+        Ok(ReleaseRef {
+            id: draft.tag.clone(),
+            url: format!(
+                "https://{}/{}/releases/tag/{}",
+                repo.account.host, repo.path, draft.tag
+            ),
+            draft: draft.draft,
+        })
+    }
+
+    fn delete_release(&self, repo: &ForgeRepo, release: &ReleaseRef) -> Result<(), ForgeError> {
+        self.check(repo)?;
+        lock(&self.state)
+            .releases
+            .retain(|(r, d)| !(*r == repo.path && d.tag == release.id));
+        Ok(())
     }
 }
 

@@ -8,11 +8,12 @@ use archipel_model::ForgeError;
 use archipel_model::forge::{
     AutoMergeReport, CiJob, CiJobLog, CiRun, CloseReason, ForgeAccount, ForgeKind, ForgeRepo,
     ForgeToken, Issue, IssueChoices, IssueDraft, IssueRef, MergeOptions, MergeReport, Namespace,
-    NewRemoteRepo, PullRequestDraft, PullRequestRef, PullRequestStatus, RemoteRepo, normalize_host,
+    NewRemoteRepo, PullRequestDraft, PullRequestRef, PullRequestStatus, ReleaseDraft, ReleaseRef,
+    RemoteRepo, normalize_host,
 };
 use archipel_model::ports::{
     CiReader, CiWriter, CredentialStore, ForgeDirectory, ForgeSignIn, IssueReader, IssueWriter,
-    PullRequestReader, PullRequestWriter,
+    PullRequestReader, PullRequestWriter, ReleaseWriter,
 };
 
 use crate::github::GitHub;
@@ -203,6 +204,24 @@ impl IssueReader for ForgeClient {
 
     fn issue_choices(&self, repo: &ForgeRepo) -> Result<IssueChoices, ForgeError> {
         self.with(&repo.account, |p, at| p.issue_choices(at, &repo.path))
+    }
+}
+
+impl ReleaseWriter for ForgeClient {
+    fn create_release(
+        &self,
+        repo: &ForgeRepo,
+        draft: &ReleaseDraft,
+    ) -> Result<ReleaseRef, ForgeError> {
+        self.with(&repo.account, |p, at| {
+            p.create_release(at, &repo.path, draft)
+        })
+    }
+
+    fn delete_release(&self, repo: &ForgeRepo, release: &ReleaseRef) -> Result<(), ForgeError> {
+        self.with(&repo.account, |p, at| {
+            p.delete_release(at, &repo.path, release)
+        })
     }
 }
 

@@ -6,7 +6,7 @@ use archipel_model::ForgeError;
 use archipel_model::forge::{
     AutoMergeReport, CiJobLog, CiRun, CloseReason, ForgeKind, ForgeToken, Issue, IssueChoices,
     IssueDraft, IssueRef, MergeOptions, MergeReport, Namespace, NewRemoteRepo, PullRequestDraft,
-    PullRequestRef, PullRequestStatus, RemoteRepo,
+    PullRequestRef, PullRequestStatus, ReleaseDraft, ReleaseRef, RemoteRepo,
 };
 
 use crate::http::HttpTransport;
@@ -204,6 +204,36 @@ fn no_issues() -> ForgeError {
     ForgeError::Unsupported("this forge does not serve issues here".into())
 }
 
+/// Releases of pushed tags (issue #142). Unsupported by default: a
+/// provider without releases implements nothing.
+pub trait ReleaseApi: Send + Sync {
+    /// Creates the release of `draft.tag`, a tag already on the forge.
+    fn create_release(
+        &self,
+        at: &Endpoint,
+        repo: &str,
+        draft: &ReleaseDraft,
+    ) -> Result<ReleaseRef, ForgeError> {
+        let _ = (at, repo, draft);
+        Err(no_releases())
+    }
+
+    /// Deletes a release; the tag stays.
+    fn delete_release(
+        &self,
+        at: &Endpoint,
+        repo: &str,
+        release: &ReleaseRef,
+    ) -> Result<(), ForgeError> {
+        let _ = (at, repo, release);
+        Err(no_releases())
+    }
+}
+
+fn no_releases() -> ForgeError {
+    ForgeError::Unsupported("this forge cannot create releases".into())
+}
+
 /// Account browsing (clone from an account / org / group) and repository
 /// creation (publish a local repository).
 pub trait DirectoryApi: Send + Sync {
@@ -230,6 +260,9 @@ pub trait DirectoryApi: Send + Sync {
 }
 
 /// A complete provider: what [`crate::ForgeClient::register`] takes.
-pub trait Provider: ForgeApi + PullRequestApi + CiApi + IssueApi + DirectoryApi {}
+pub trait Provider:
+    ForgeApi + PullRequestApi + CiApi + IssueApi + ReleaseApi + DirectoryApi
+{
+}
 
-impl<T: ForgeApi + PullRequestApi + CiApi + IssueApi + DirectoryApi> Provider for T {}
+impl<T: ForgeApi + PullRequestApi + CiApi + IssueApi + ReleaseApi + DirectoryApi> Provider for T {}
