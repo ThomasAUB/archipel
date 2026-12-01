@@ -15,6 +15,7 @@ use gpui_kit::{
     PathBuilder, Pixels, Point, SharedString, Window, canvas, div, point, px, uniform_list,
 };
 
+use crate::staging::StagingEvent;
 use crate::theme::{color, lane, mono_font, radius, row_height};
 use crate::widgets::{SHORT_OID, list_row, scroll_list};
 
@@ -119,10 +120,16 @@ impl RepoView {
                 out
             }),
         );
+        let reflog = self
+            .core
+            .ui_state()
+            .is_some_and(|ui| ui.show_reflog)
+            .then(|| render_reflog_banner(cx));
         div()
             .size_full()
             .flex()
             .flex_col()
+            .children(reflog)
             .children(search)
             .child(header)
             .child(
@@ -611,6 +618,37 @@ pub(super) fn compare_mark(applied: bool, cx: &App) -> gpui_kit::Div {
         } else {
             accent.opacity(0.35)
         })
+}
+
+/// The strip above the graph while it shows the reflog, with **Exit**.
+fn render_reflog_banner(cx: &mut Context<RepoView>) -> AnyElement {
+    let hover = color(cx, T::AccentHover);
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_1()
+        .bg(color(cx, T::BgElevated))
+        .border_b_1()
+        .border_color(color(cx, T::BorderSubtle))
+        .text_sm()
+        .child(
+            div()
+                .text_color(color(cx, T::FgDefault))
+                .child("Reflog mode enabled"),
+        )
+        .child(
+            div()
+                .id("reflog-exit")
+                .cursor_pointer()
+                .text_color(color(cx, T::AccentText))
+                .hover(move |s| s.text_color(hover))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(StagingEvent::ExitReflog)))
+                .child("Exit"),
+        )
+        .into_any_element()
 }
 
 /// Time `t` as shown in date column `column`: relative, or exact.
