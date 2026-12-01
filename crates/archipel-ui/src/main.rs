@@ -16,6 +16,8 @@
 //! `archipel git-credential <op>` is not for people: the core hands it to
 //! `git` as a credential helper serving the forge tokens to HTTPS fetch and
 //! push. It answers on stdout and exits, before any window or hand-off.
+//! Nor is `archipel install-update <new> <current>`: an update started
+//! again as administrator, to swap a binary the user may not write.
 
 // Release builds are GUI-subsystem executables on Windows: launching from
 // Explorer opens no console window. Debug builds keep the console so logs
@@ -198,11 +200,31 @@ fn git_credential(op: &str) -> i32 {
     }
 }
 
+/// Runs as the administrator part of an update (`install-update <new>
+/// <current>`): puts the downloaded binary in place of the installed one.
+fn install_update(new: Option<String>, current: Option<String>) -> i32 {
+    let (Some(new), Some(current)) = (new, current) else {
+        eprintln!("archipel install-update: expected <new> <current>");
+        return 2;
+    };
+    match archipel_compose::install_update(new.as_ref(), current.as_ref()) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("archipel install-update: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let mut raw = std::env::args().skip(1);
-    if raw.next().as_deref() == Some("git-credential") {
-        let op = raw.next().unwrap_or_default();
-        std::process::exit(git_credential(&op));
+    match raw.next().as_deref() {
+        Some("git-credential") => {
+            let op = raw.next().unwrap_or_default();
+            std::process::exit(git_credential(&op));
+        }
+        Some("install-update") => std::process::exit(install_update(raw.next(), raw.next())),
+        _ => {}
     }
     startup::begin();
     let args = match parse_args() {

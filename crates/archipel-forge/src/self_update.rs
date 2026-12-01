@@ -13,6 +13,13 @@
 //!   `.zip`), macOS and Linux, so no archive crate is needed. On Windows the
 //!   one in `System32` is used: Git's GNU tar, often first on `PATH`, reads
 //!   neither `.zip` nor `C:` paths.
+//! * A binary in a folder the user cannot write (`C:\Program Files`,
+//!   `/usr/local/bin`) is swapped by the running binary started again as
+//!   administrator (`archipel install-update <new> <current>`, see
+//!   [`install_update`]): UAC through PowerShell's `Start-Process -Verb
+//!   RunAs` on Windows (no `unsafe` for `ShellExecuteEx`), the system
+//!   password prompt of `osascript` on macOS, `pkexec` elsewhere. Only the
+//!   swap runs elevated; the download and the checks do not.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -287,11 +294,28 @@ fn find_binary(unpacked: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Puts `new` in place of `current` (see the module doc).
+/// Puts `new` in place of `current` (see the module doc), as administrator
+/// when the user may not write there.
 fn replace(current: &Path, new: &Path) -> Result<(), ForgeError> {
+    match swap(current, new) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => replace_elevated(current, new),
+        swapped => {
+            swapped.map_err(|e| update_error(format!("cannot replace {}: {e}", current.display())))
+        }
+    }
+}
+
+/// Puts `new` in place of `current`: the `install-update` command, run as
+/// administrator by an install that may not write next to the binary.
+pub fn install_update(new: &Path, current: &Path) -> Result<(), ForgeError> {
+    swap(current, new)
+        .map_err(|e| update_error(format!("cannot replace {}: {e}", current.display())))
+}
+
+/// Copies `new` next to `current`, then swaps them (see the module doc).
+fn swap(current: &Path, new: &Path) -> io::Result<()> {
     let staged = staged_path(current);
-    std::fs::copy(new, &staged)
-        .map_err(|e| update_error(format!("cannot write {}: {e}", staged.display())))?;
+    std::fs::copy(new, &staged)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -308,10 +332,136 @@ fn replace(current: &Path, new: &Path) -> Result<(), ForgeError> {
     } else {
         std::fs::rename(&staged, current)
     };
-    swapped.map_err(|e| {
+    swapped.inspect_err(|_| {
         let _ = std::fs::remove_file(&staged);
-        update_error(format!("cannot replace {}: {e}", current.display()))
     })
+}
+
+/// Runs `install-update` as administrator (see the module doc), waiting for
+/// it: the system asks for the rights, and a refusal fails the install.
+fn replace_elevated(current: &Path, new: &Path) -> Result<(), ForgeError> {
+    let exe = std::env::current_exe()
+        .map_err(|e| update_error(format!("cannot locate the running binary: {e}")))?;
+    let out = elevated_command(&exe, new, current)
+        .output()
+        .map_err(|e| update_error(format!("cannot ask for administrator rights: {e}")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let refused = if cfg!(windows) {
+        out.status.code() == Some(RUNAS_REFUSED)
+    } else if cfg!(target_os = "macos") {
+        // osascript: "User canceled. (-128)".
+        String::from_utf8_lossy(&out.stderr).contains("(-128)")
+    } else {
+        // pkexec: 126 when the dialog is dismissed, 127 when not authorized.
+        matches!(out.status.code(), Some(126 | 127))
+    };
+    Err(update_error(if refused {
+        format!(
+            "cannot replace {}: administrator rights were not granted",
+            current.display()
+        )
+    } else {
+        format!(
+            "cannot replace {} as administrator ({})",
+            current.display(),
+            out.status
+        )
+    }))
+}
+
+/// The exit code of the Windows elevation script when `Start-Process` fails:
+/// UAC was refused (`ERROR_CANCELLED`).
+const RUNAS_REFUSED: i32 = 1223;
+
+/// The command running `exe install-update <new> <current>` as
+/// administrator (see the module doc).
+#[cfg(windows)]
+fn elevated_command(exe: &Path, new: &Path, current: &Path) -> Command {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = runas_script(exe, new, current);
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let powershell = std::env::var_os("SystemRoot")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(powershell);
+    cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+        .arg(base64(&utf16))
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// The command running `exe install-update <new> <current>` as
+/// administrator (see the module doc).
+#[cfg(target_os = "macos")]
+fn elevated_command(exe: &Path, new: &Path, current: &Path) -> Command {
+    let shell = [exe, Path::new("install-update"), new, current]
+        .map(|p| sh_quote(&p.to_string_lossy()))
+        .join(" ");
+    let apple = shell.replace('\\', r"\\").replace('"', "\\\"");
+    let mut cmd = Command::new("osascript");
+    cmd.arg("-e").arg(format!(
+        "do shell script \"{apple}\" with administrator privileges"
+    ));
+    cmd
+}
+
+/// The command running `exe install-update <new> <current>` as
+/// administrator (see the module doc).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn elevated_command(exe: &Path, new: &Path, current: &Path) -> Command {
+    let mut cmd = Command::new("pkexec");
+    cmd.arg(exe).arg("install-update").arg(new).arg(current);
+    cmd
+}
+
+/// PowerShell starting `exe install-update "<new>" "<current>"` through UAC
+/// and exiting with its exit code, or [`RUNAS_REFUSED`] when it cannot start.
+#[cfg(any(windows, test))]
+fn runas_script(exe: &Path, new: &Path, current: &Path) -> String {
+    // A single-quoted PowerShell string: nothing in it is expanded.
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    // Windows paths cannot hold `"`.
+    let args = format!(
+        "install-update \"{}\" \"{}\"",
+        new.display(),
+        current.display()
+    );
+    format!(
+        "try {{ $p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru \
+         -ErrorAction Stop; exit $p.ExitCode }} catch {{ exit {RUNAS_REFUSED} }}",
+        quote(&exe.to_string_lossy()),
+        quote(&args)
+    )
+}
+
+/// `bytes` in standard Base64 (PowerShell's `-EncodedCommand`).
+#[cfg(any(windows, test))]
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                char::from(DIGITS[((n >> (18 - 6 * i)) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// `s` as one single-quoted `sh` word.
+#[cfg(any(target_os = "macos", test))]
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 #[cfg(test)]
@@ -413,6 +563,32 @@ mod tests {
         .unwrap();
         assert!(std::fs::metadata(&current).unwrap().len() > 1_000_000);
         assert_eq!(shown.lock().unwrap().last(), Some(&100));
+    }
+
+    #[test]
+    fn base64_of_each_padding() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xff, 0xfe, 0x00]), "//4A");
+    }
+
+    #[test]
+    fn the_elevation_script_quotes_the_paths() {
+        let script = runas_script(
+            Path::new(r"C:\Program Files\O'Neil\archipel.exe"),
+            Path::new(r"C:\Temp\new\archipel.exe"),
+            Path::new(r"C:\Program Files\O'Neil\archipel.exe"),
+        );
+        assert!(script.contains(r"-FilePath 'C:\Program Files\O''Neil\archipel.exe'"));
+        assert!(script.contains(
+            r#"-ArgumentList 'install-update "C:\Temp\new\archipel.exe" "C:\Program Files\O''Neil\archipel.exe"'"#
+        ));
+        assert!(script.contains("-Verb RunAs -Wait -PassThru"));
+        assert!(script.ends_with("catch { exit 1223 }"));
+        assert_eq!(sh_quote("/opt/it's here"), r"'/opt/it'\''s here'");
     }
 
     #[test]

@@ -168,6 +168,13 @@ pub fn git_credential(dirs: &AppDirs, op: &str, input: &str) -> Result<String, F
     )
 }
 
+/// Puts the downloaded binary `new` in place of `current`: the
+/// `install-update` command an update runs as administrator when it may not
+/// write next to the binary ([`archipel_forge::self_update::install_update`]).
+pub fn install_update(new: &Path, current: &Path) -> Result<(), ForgeError> {
+    archipel_forge::self_update::install_update(new, current)
+}
+
 /// Options of [`compose_with`].
 #[derive(Clone, Debug, Default)]
 pub struct ComposeOptions {
