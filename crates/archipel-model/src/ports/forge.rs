@@ -12,7 +12,8 @@ use crate::error::ForgeError;
 use crate::forge::{
     AutoMergeReport, CiJob, CiJobLog, CiRun, CloseReason, ForgeAccount, ForgeKind, ForgeRepo,
     ForgeToken, Issue, IssueChoices, IssueDraft, IssueRef, MergeOptions, MergeReport, Namespace,
-    NewRemoteRepo, PullRequestDraft, PullRequestRef, PullRequestStatus, Release, RemoteRepo,
+    NewRemoteRepo, PullRequestDraft, PullRequestRef, PullRequestStatus, Release, ReleaseDraft,
+    ReleaseRef, RemoteRepo,
 };
 
 /// Reads open pull / merge requests (dashboard column, review list).
@@ -127,6 +128,19 @@ pub trait IssueWriter: Send + Sync {
     ) -> Result<(), ForgeError>;
     /// Reopens a closed issue.
     fn reopen_issue(&self, repo: &ForgeRepo, number: u64) -> Result<(), ForgeError>;
+}
+
+/// Creates releases for pushed tags (issue #142). A token without the
+/// right to fails with a message naming the scope to add.
+pub trait ReleaseWriter: Send + Sync {
+    /// Creates the release of `draft.tag`, which must be on the forge.
+    fn create_release(
+        &self,
+        repo: &ForgeRepo,
+        draft: &ReleaseDraft,
+    ) -> Result<ReleaseRef, ForgeError>;
+    /// Deletes a release (the tag stays).
+    fn delete_release(&self, repo: &ForgeRepo, release: &ReleaseRef) -> Result<(), ForgeError>;
 }
 
 /// Lists what an account can see (clone from an account / org / group),

@@ -6,13 +6,15 @@ use archipel_model::forge::{
     AutoMergeReport, CiJob, CiJobState, CiRun, CiState, CloseReason, ForgeKind, Issue,
     IssueChoices, IssueDraft, IssueRef, MergeMethod, MergeOptions, MergeReport, MergeState,
     Namespace, NamespaceKind, NewRemoteRepo, PullRequestDraft, PullRequestRef, PullRequestStatus,
-    RemoteRepo, ReviewState,
+    ReleaseDraft, ReleaseRef, RemoteRepo, ReviewState,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::http::{Api, Auth, Method, encode, optional, parse_time, permission, scoped};
-use crate::provider::{CiApi, DirectoryApi, Endpoint, ForgeApi, IssueApi, PullRequestApi};
+use crate::provider::{
+    CiApi, DirectoryApi, Endpoint, ForgeApi, IssueApi, PullRequestApi, ReleaseApi,
+};
 
 /// The GitLab provider.
 pub struct GitLab;
@@ -218,6 +220,23 @@ fn check_issues(api: &Api<'_>, repo: &str) -> Result<(), ForgeError> {
 
 /// What a token needs to assign a merge request.
 const ASSIGN_SCOPE: &str = "the token needs the api scope, and the Developer role on the project";
+
+/// What a token needs to create or delete a release.
+const RELEASE_SCOPE: &str = "the token needs the api scope, and the Developer role on the \
+                             project (Maintainer when the tag is protected)";
+
+#[derive(Deserialize)]
+struct CreatedRelease {
+    tag_name: String,
+    #[serde(rename = "_links", default)]
+    links: Option<ReleaseLinks>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseLinks {
+    #[serde(rename = "self")]
+    page: Option<String>,
+}
 
 /// What a token needs to create a project.
 const CREATE_SCOPE: &str = "the token needs the api scope, and in a group a role allowed to \
@@ -763,6 +782,61 @@ impl IssueApi for GitLab {
             ),
             "reopen the issue",
             ISSUE_SCOPE,
+        )
+    }
+}
+
+impl ReleaseApi for GitLab {
+    /// GitLab has no draft nor pre-release: the release is published.
+    fn create_release(
+        &self,
+        at: &Endpoint,
+        repo: &str,
+        draft: &ReleaseDraft,
+    ) -> Result<ReleaseRef, ForgeError> {
+        let body = json!({
+            "tag_name": draft.tag,
+            "name": draft.name,
+            "description": draft.notes,
+        });
+        let created: CreatedRelease = scoped(
+            api(at).write(
+                Method::Post,
+                &format!("{}/releases", project(repo)),
+                body,
+                &format!("project {repo}"),
+            ),
+            "create a release",
+            RELEASE_SCOPE,
+        )
+        .map_err(|e| crate::http::already_released(e, 409, repo, &draft.tag))?;
+        let url = created.links.and_then(|l| l.page).unwrap_or_else(|| {
+            format!(
+                "https://{}/{repo}/-/releases/{}",
+                at.host,
+                encode(&created.tag_name)
+            )
+        });
+        Ok(ReleaseRef {
+            id: created.tag_name,
+            url,
+            draft: false,
+        })
+    }
+
+    fn delete_release(
+        &self,
+        at: &Endpoint,
+        repo: &str,
+        release: &ReleaseRef,
+    ) -> Result<(), ForgeError> {
+        scoped(
+            api(at).delete(
+                &format!("{}/releases/{}", project(repo), encode(&release.id)),
+                &format!("release {} of {repo}", release.id),
+            ),
+            "delete a release",
+            RELEASE_SCOPE,
         )
     }
 }
