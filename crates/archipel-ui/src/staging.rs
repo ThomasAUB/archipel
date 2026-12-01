@@ -249,6 +249,8 @@ pub enum StagingEvent {
     ),
     /// Open the Remove Worktree confirmation of this worktree.
     RemoveWorktree(archipel_model::RepoId),
+    /// Open the New release dialog on this repo.
+    NewRelease(archipel_model::RepoId),
     /// Open the Worktree Switcher on the worktrees of this repo's repository.
     SwitchWorktree(archipel_model::RepoId),
     /// Open the Worktree Menu of this worktree at this position.

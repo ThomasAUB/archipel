@@ -12,6 +12,7 @@ use crate::commit_panel::CommitPanel;
 use crate::forge_panel::ForgeTab;
 use crate::new_repo_dialog::{NewRepoDialog, NewRepoEvent};
 use crate::publish_dialog::{PublishDialog, PublishEvent};
+use crate::release_dialog::{ReleaseDialog, ReleaseEvent};
 
 use super::Workspace;
 use super::menus::Menu;
@@ -140,6 +141,10 @@ impl Workspace {
             "forge.new_issue" => {
                 let ids = self.targets();
                 self.open_forge(ForgeTab::NewIssue(ids), window, cx);
+            }
+            "release.new" => {
+                let ids = self.targets();
+                self.open_release(ids, window, cx);
             }
             "forge.open_pull_request" => self.open_pull_request(cx),
             "forge.open_ci" => self.open_ci(cx),
@@ -312,6 +317,21 @@ impl Workspace {
             PublishEvent::SignIn => this.open_forge(ForgeTab::Accounts, window, cx),
         });
         self.show_overlay(Overlay::Publish(dialog), sub, cx);
+    }
+
+    /// Opens the New release dialog on `ids` (all repos when empty).
+    pub(super) fn open_release(
+        &mut self,
+        ids: Vec<RepoId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.core.clone();
+        let dialog = cx.new(|cx| ReleaseDialog::new(core, ids, window, cx));
+        let sub = cx.subscribe_in(&dialog, window, |this, _, e, window, cx| match e {
+            ReleaseEvent::Closed => this.close_overlay(window, cx),
+        });
+        self.show_overlay(Overlay::Release(dialog), sub, cx);
     }
 
     #[allow(clippy::unused_self)] // called like every other view action

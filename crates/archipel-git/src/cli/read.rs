@@ -463,6 +463,37 @@ impl HistoryReader for GitCli {
         )?;
         Ok(out.code == Some(0))
     }
+
+    fn commits_between(
+        &self,
+        repo: &RepoPath,
+        since: Option<Oid>,
+        tip: Oid,
+        limit: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CommitText>, GitError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let max = format!("--max-count={limit}");
+        let mut cmd = Cmd::new(
+            repo.as_path(),
+            CmdKind::Read,
+            &["log", "-z", TEXT_FORMAT, &max],
+        )
+        .arg(tip.to_hex())
+        .cancel(cancel);
+        if let Some(since) = since {
+            cmd = cmd.arg(format!("^{}", since.to_hex()));
+        }
+        let out = self.runner.run(cmd.arg("--"))?;
+        String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .map(|r| r.trim_start_matches('\n'))
+            .filter(|r| !r.is_empty())
+            .map(parse_text)
+            .collect()
+    }
 }
 
 /// Commit ids one per line, for `--stdin`.

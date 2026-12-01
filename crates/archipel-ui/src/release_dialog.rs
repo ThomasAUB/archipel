@@ -1,0 +1,686 @@
+//! The New release dialog (issue #142): one row per repo with its latest
+//! release, unreleased commits and the version to release (suggested from
+//! the commits, editable, or bumped with a chip); the selected repo's tag,
+//! version bump, commit message and release notes (editable). Release
+//! commits the bump, tags, pushes and creates the forge releases, then the
+//! dialog lists how each repo went.
+
+use std::sync::Arc;
+
+use archipel_app::release::{Bump, FIRST_VERSION, Version};
+use archipel_app::{App as Core, ReleaseCandidate, ReleaseOutcome, ReleasePlan, ReleasePreview};
+use archipel_model::RepoId;
+use archipel_model::release::BumpRule;
+use archipel_ops::PushState;
+use archipel_theme::ColorToken as T;
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    Context, Entity, EventEmitter, KeyDownEvent, SharedString, Subscription, Window, div, px,
+};
+
+use crate::theme::color;
+use crate::widgets::{
+    button, check, check_box, chip, dialog_frame, field, list_row, primary_button, section,
+};
+
+/// What the dialog reports to the workspace.
+pub enum ReleaseEvent {
+    /// Closed (cancelled or done).
+    Closed,
+}
+
+/// One repo of the dialog.
+struct Row {
+    candidate: ReleaseCandidate,
+    checked: bool,
+    version: Entity<InputState>,
+    /// The preview of the version typed: `None` while it loads.
+    preview: Option<Result<ReleasePreview, String>>,
+    /// Number of the latest preview asked, so an older answer is dropped.
+    asked: u64,
+}
+
+impl Row {
+    fn parsed(&self, cx: &gpui_kit::App) -> Option<Version> {
+        Version::parse(self.version.read(cx).value().trim())
+    }
+
+    /// Why the row cannot be released as it stands.
+    fn problem(&self, cx: &gpui_kit::App) -> Option<String> {
+        if let Some(why) = &self.candidate.blocked {
+            return Some(why.clone());
+        }
+        let Some(version) = self.parsed(cx) else {
+            return Some("not a version (1.2.3)".into());
+        };
+        if let Some((tag, latest)) = &self.candidate.latest
+            && version <= *latest
+        {
+            return Some(format!("not above {tag}"));
+        }
+        match &self.preview {
+            None => Some("preparing…".into()),
+            Some(Err(e)) => Some(e.clone()),
+            Some(Ok(_)) => None,
+        }
+    }
+}
+
+/// The New release dialog.
+pub struct ReleaseDialog {
+    core: Arc<Core>,
+    /// `None` while the repos are read; `Err` when they cannot be.
+    rows: Option<Result<Vec<Row>, String>>,
+    selected: usize,
+    notes: Entity<TextareaState>,
+    push: bool,
+    forge: bool,
+    busy: bool,
+    error: Option<String>,
+    outcomes: Option<Vec<ReleaseOutcome>>,
+    subs: Vec<Subscription>,
+}
+
+impl EventEmitter<ReleaseEvent> for ReleaseDialog {}
+
+impl ReleaseDialog {
+    /// The dialog for `ids` (all repos when empty).
+    pub fn new(
+        core: Arc<Core>,
+        ids: Vec<RepoId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let notes = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(8)
+                .placeholder("Release notes (Markdown)")
+        });
+        let notes_sub = cx.subscribe_in(&notes, window, |d: &mut Self, n, e, _, cx| {
+            if let InputEvent::Change = e {
+                let text = n.read(cx).value().to_string();
+                if let Some(Ok(rows)) = &mut d.rows
+                    && let Some(Some(Ok(p))) = rows.get_mut(d.selected).map(|r| r.preview.as_mut())
+                {
+                    p.notes = text;
+                }
+            }
+        });
+        let dialog = Self {
+            core,
+            rows: None,
+            selected: 0,
+            notes,
+            push: true,
+            forge: true,
+            busy: false,
+            error: None,
+            outcomes: None,
+            subs: vec![notes_sub],
+        };
+        dialog.load(ids, window, cx);
+        dialog
+    }
+
+    fn load(&self, ids: Vec<RepoId>, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let handle = self
+            .core
+            .scheduler()
+            .runtime()
+            .spawn(async move { core.release_candidates(&ids).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update_in(cx, |d, window, cx| {
+                match result {
+                    Ok(Ok(candidates)) => {
+                        let rows = candidates
+                            .into_iter()
+                            .map(|c| d.row(c, window, cx))
+                            .collect::<Vec<_>>();
+                        d.selected = rows.iter().position(|r| r.checked).unwrap_or(0);
+                        d.rows = Some(Ok(rows));
+                        for i in 0..d.rows_len() {
+                            d.refresh_preview(i, window, cx);
+                        }
+                    }
+                    Ok(Err(e)) => d.rows = Some(Err(e.to_string())),
+                    Err(e) => d.rows = Some(Err(e.to_string())),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn rows_len(&self) -> usize {
+        match &self.rows {
+            Some(Ok(rows)) => rows.len(),
+            _ => 0,
+        }
+    }
+
+    fn row(
+        &mut self,
+        candidate: ReleaseCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Row {
+        let suggested = candidate.suggested.version.to_string();
+        let version = cx.new(|cx| InputState::new(window, cx).default_value(suggested));
+        let repo = candidate.repo;
+        self.subs.push(
+            cx.subscribe_in(&version, window, move |d: &mut Self, _, e, window, cx| {
+                if let InputEvent::Change = e
+                    && let Some(i) = d.index_of(repo)
+                {
+                    d.refresh_preview(i, window, cx);
+                }
+            }),
+        );
+        let checked = candidate.blocked.is_none() && candidate.has_changes();
+        Row {
+            candidate,
+            checked,
+            version,
+            preview: None,
+            asked: 0,
+        }
+    }
+
+    fn index_of(&self, repo: RepoId) -> Option<usize> {
+        match &self.rows {
+            Some(Ok(rows)) => rows.iter().position(|r| r.candidate.repo == repo),
+            _ => None,
+        }
+    }
+
+    /// Prepares the tag, notes and bump of row `i` at its version.
+    fn refresh_preview(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Ok(rows)) = &mut self.rows else {
+            return;
+        };
+        let Some(row) = rows.get_mut(i) else {
+            return;
+        };
+        row.asked += 1;
+        let asked = row.asked;
+        let Some(version) = row.parsed(cx) else {
+            row.preview = Some(Err("not a version (1.2.3)".into()));
+            cx.notify();
+            return;
+        };
+        row.preview = None;
+        let (core, candidate) = (self.core.clone(), row.candidate.clone());
+        let repo = candidate.repo;
+        let handle = self
+            .core
+            .scheduler()
+            .runtime()
+            .spawn(async move { core.release_preview(&candidate, &version).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update_in(cx, |d, window, cx| {
+                let Some(i) = d.index_of(repo) else {
+                    return;
+                };
+                let selected = d.selected == i;
+                let Some(Ok(rows)) = &mut d.rows else {
+                    return;
+                };
+                let row = &mut rows[i];
+                if row.asked != asked {
+                    return;
+                }
+                row.preview = Some(match result {
+                    Ok(Ok(p)) => Ok(p),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                });
+                if selected {
+                    d.show_notes(window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Puts the selected row's notes in the notes box.
+    fn show_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = match &self.rows {
+            Some(Ok(rows)) => match rows.get(self.selected).and_then(|r| r.preview.as_ref()) {
+                Some(Ok(p)) => p.notes.clone(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        self.notes.update(cx, |n, cx| n.set_value(text, window, cx));
+    }
+
+    fn select(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = i;
+        self.show_notes(window, cx);
+        cx.notify();
+    }
+
+    /// Sets row `i`'s version to its latest release bumped by `bump`.
+    fn bump(&mut self, i: usize, bump: Bump, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Ok(rows)) = &self.rows else {
+            return;
+        };
+        let Some(row) = rows.get(i) else {
+            return;
+        };
+        let version = row
+            .candidate
+            .latest
+            .as_ref()
+            .map_or(FIRST_VERSION, |(_, v)| v.bump(bump));
+        row.version
+            .update(cx, |v, cx| v.set_value(version.to_string(), window, cx));
+    }
+
+    fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(Ok(rows)) = &self.rows else {
+            return;
+        };
+        let mut plans = Vec::new();
+        let mut learned: Vec<BumpRule> = Vec::new();
+        let mut message = None;
+        for row in rows.iter().filter(|r| r.checked) {
+            if let Some(why) = row.problem(cx) {
+                self.error = Some(format!("{}: {why}", row.candidate.name));
+                cx.notify();
+                return;
+            }
+            let (Some(version), Some(Ok(preview))) = (row.parsed(cx), row.preview.clone()) else {
+                continue;
+            };
+            if row.candidate.learned_from.is_some() {
+                for rule in &row.candidate.rules {
+                    if !learned.contains(rule) {
+                        learned.push(rule.clone());
+                    }
+                }
+                message.get_or_insert_with(|| row.candidate.commit_message.clone());
+            }
+            let push = self.push && row.candidate.has_upstream;
+            plans.push(ReleasePlan {
+                repo: row.candidate.repo,
+                version,
+                preview,
+                push,
+                forge: (push && self.forge)
+                    .then(|| row.candidate.forge.clone().ok())
+                    .flatten(),
+            });
+        }
+        if plans.is_empty() {
+            self.error = Some("Tick the repositories to release".into());
+            cx.notify();
+            return;
+        }
+        let learned = message.map(|m| (learned, m));
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let core = self.core.clone();
+        let handle = self
+            .core
+            .scheduler()
+            .runtime()
+            .spawn(async move { core.release(plans, learned).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |d, cx| {
+                d.busy = false;
+                match result {
+                    Ok(Ok(outcomes)) => d.outcomes = Some(outcomes),
+                    Ok(Err(e)) => d.error = Some(e.to_string()),
+                    Err(e) => d.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_rows(&self, rows: &[Row], cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let c = &row.candidate;
+                let latest = c
+                    .latest
+                    .as_ref()
+                    .map_or_else(|| "no release yet".to_owned(), |(t, _)| t.clone());
+                let commits = match (c.commits.len(), c.truncated) {
+                    (0, _) => "no new commit".to_owned(),
+                    (1, _) => "1 commit".to_owned(),
+                    (n, false) => format!("{n} commits"),
+                    (n, true) => format!("{n}+ commits"),
+                };
+                let (status, tone) = match row.problem(cx) {
+                    Some(why) if row.checked => (why, T::StatusWarning),
+                    Some(why) => (why, T::FgMuted),
+                    None => (commits, T::FgMuted),
+                };
+                let chips = [
+                    (Bump::Patch, "patch"),
+                    (Bump::Minor, "minor"),
+                    (Bump::Major, "major"),
+                ]
+                .into_iter()
+                .map(|(b, label)| {
+                    chip(
+                        SharedString::from(format!("rel-bump-{i}-{label}")),
+                        label,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |d, _, window, cx| d.bump(i, b, window, cx)))
+                });
+                list_row(("rel-row", i), i == self.selected, cx)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .on_click(cx.listener(move |d, _, window, cx| d.select(i, window, cx)))
+                    .child(
+                        div()
+                            .id(("rel-check", i))
+                            .child(check_box(row.checked, cx))
+                            .on_click(cx.listener(move |d, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(Ok(rows)) = &mut d.rows {
+                                    rows[i].checked = !rows[i].checked;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().w(px(140.0)).truncate().child(c.name.clone()))
+                    .child(
+                        div()
+                            .w(px(110.0))
+                            .truncate()
+                            .text_color(color(cx, T::FgMuted))
+                            .child(format!("{latest} →")),
+                    )
+                    .child(div().w(px(90.0)).child(Input::new(&row.version)))
+                    .child(div().flex().gap_1().children(chips))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(color(cx, tone))
+                            .child(status),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// Tag, bump, commit message and notes of the selected row.
+    fn render_detail(&self, row: &Row, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let c = &row.candidate;
+        let muted = color(cx, T::FgMuted);
+        let warn = color(cx, T::StatusWarning);
+        let mut out = div().flex().flex_col().gap_2();
+        match &row.preview {
+            None => {
+                return out
+                    .child(div().text_color(muted).child("Preparing…"))
+                    .into_any_element();
+            }
+            Some(Err(e)) => {
+                return out
+                    .child(div().text_color(color(cx, T::StatusError)).child(e.clone()))
+                    .into_any_element();
+            }
+            Some(Ok(p)) => {
+                out = out.child(field("Tag", div().child(p.tag.clone()), cx));
+                let bump: gpui_kit::AnyElement = if c.rules.is_empty() {
+                    div()
+                        .text_color(muted)
+                        .child(if c.latest.is_some() {
+                            "No bump rules: tag only (no past bump commit to learn from)"
+                        } else {
+                            "First release: tag only"
+                        })
+                        .into_any_element()
+                } else {
+                    let files: Vec<String> = p.bump.edits.iter().map(|e| e.path.clone()).collect();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(if files.is_empty() {
+                            div().text_color(warn).child("No file changes")
+                        } else {
+                            div().child(files.join(", "))
+                        })
+                        .children((!p.bump.unchanged.is_empty()).then(|| {
+                            div()
+                                .text_color(warn)
+                                .child(format!("Unchanged: {}", p.bump.unchanged.join(", ")))
+                        }))
+                        .children((!p.bump.unreadable.is_empty()).then(|| {
+                            div().text_color(muted).child(format!(
+                                "Not in this repo: {}",
+                                p.bump.unreadable.join(", ")
+                            ))
+                        }))
+                        .children(c.learned_from.as_ref().map(|from| {
+                            div().text_color(muted).child(format!(
+                                "Rules learned from {from}, saved to the project on release"
+                            ))
+                        }))
+                        .into_any_element()
+                };
+                out = out.child(field("Bump", bump, cx));
+                if !p.bump.edits.is_empty() {
+                    out = out.child(field("Commit", div().child(p.commit_message.clone()), cx));
+                }
+                let forge = match &c.forge {
+                    Ok(f) => format!("{} on {}", f.path, f.account.host),
+                    Err(e) => e.clone(),
+                };
+                out = out.child(field("Forge", div().text_color(muted).child(forge), cx));
+                if !c.has_upstream {
+                    out = out.child(
+                        div()
+                            .text_color(warn)
+                            .child("The branch has no upstream: released locally, not pushed"),
+                    );
+                }
+            }
+        }
+        out.child(Textarea::new(&self.notes)).into_any_element()
+    }
+
+    fn render_outcomes(
+        outcomes: &[ReleaseOutcome],
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui_kit::AnyElement> {
+        outcomes
+            .iter()
+            .map(|o| {
+                let (text, tone) = match &o.result {
+                    Err(e) => (format!("{}: {e}", o.name), T::StatusError),
+                    Ok(r) => {
+                        let mut parts = vec![format!("{}: tagged {}", o.name, r.tag)];
+                        match &r.push {
+                            PushState::Local => parts.push("not pushed".into()),
+                            PushState::Pushed(remote) => parts.push(format!("pushed to {remote}")),
+                            PushState::Failed(e) => parts.push(format!("push failed: {e}")),
+                        }
+                        let mut tone = match r.push {
+                            PushState::Failed(_) => T::StatusWarning,
+                            _ => T::StatusSuccess,
+                        };
+                        match &o.forge {
+                            Some(Ok(rel)) if rel.draft => {
+                                parts.push(format!("draft release {}", rel.url));
+                            }
+                            Some(Ok(rel)) => parts.push(format!("release {}", rel.url)),
+                            Some(Err(e)) => {
+                                parts.push(format!("forge release failed: {e}"));
+                                tone = T::StatusWarning;
+                            }
+                            None => {}
+                        }
+                        (parts.join(" · "), tone)
+                    }
+                };
+                div()
+                    .text_color(color(cx, tone))
+                    .child(text)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The repo rows and the selected repo's detail.
+    fn render_body(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        match &self.rows {
+            None => div()
+                .text_color(color(cx, T::FgMuted))
+                .child("Reading the repositories…")
+                .into_any_element(),
+            Some(Err(e)) => div()
+                .text_color(color(cx, T::StatusError))
+                .child(e.clone())
+                .into_any_element(),
+            Some(Ok(rows)) => {
+                let list = self.render_rows(rows, cx);
+                let detail = rows.get(self.selected).map(|r| self.render_detail(r, cx));
+                let name = rows
+                    .get(self.selected)
+                    .map(|r| r.candidate.name.to_uppercase())
+                    .unwrap_or_default();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section("REPOS · LATEST → VERSION", cx))
+                    .child(
+                        div()
+                            .id("rel-rows")
+                            .max_h(px(220.0))
+                            .overflow_y_scrollbar()
+                            .children(list),
+                    )
+                    .child(section(name, cx))
+                    .child(
+                        div()
+                            .id("rel-detail")
+                            .max_h(px(340.0))
+                            .overflow_y_scrollbar()
+                            .children(detail),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+impl Render for ReleaseDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame = dialog_frame("release", "New release", cx)
+            .w(px(820.0))
+            .max_h(px(760.0))
+            .on_key_down(cx.listener(|_, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    cx.emit(ReleaseEvent::Closed);
+                }
+            }));
+        if let Some(outcomes) = &self.outcomes {
+            let lines = Self::render_outcomes(outcomes, cx);
+            return frame
+                .child(section("RESULT", cx))
+                .child(
+                    div()
+                        .id("rel-result")
+                        .max_h(px(400.0))
+                        .overflow_y_scrollbar()
+                        .children(lines),
+                )
+                .child(
+                    div()
+                        .text_color(color(cx, T::FgMuted))
+                        .child("Undo the release from the operations drawer while it is local."),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        primary_button("rel-close", "Close", cx)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ReleaseEvent::Closed))),
+                    ),
+                );
+        }
+        let body = self.render_body(cx);
+        let count = match &self.rows {
+            Some(Ok(rows)) => rows.iter().filter(|r| r.checked).count(),
+            _ => 0,
+        };
+        let label = match (self.busy, count) {
+            (true, _) => "Releasing…".to_owned(),
+            (false, 1) => "Release 1 repo".to_owned(),
+            (false, n) => format!("Release {n} repos"),
+        };
+        frame
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(
+                        check("rel-push", "Push branch and tag", self.push, cx).on_click(
+                            cx.listener(|d, _, _, cx| {
+                                d.push = !d.push;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        check(
+                            "rel-forge",
+                            "Create the forge release",
+                            self.forge && self.push,
+                            cx,
+                        )
+                        .on_click(cx.listener(|d, _, _, cx| {
+                            d.forge = !d.forge;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .children(
+                self.error
+                    .clone()
+                    .map(|e| div().text_color(color(cx, T::StatusError)).child(e)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button("rel-cancel", "Cancel", cx)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ReleaseEvent::Closed))),
+                    )
+                    .child(
+                        primary_button("rel-go", label, cx)
+                            .on_click(cx.listener(|d, _, window, cx| d.release(window, cx))),
+                    ),
+            )
+    }
+}

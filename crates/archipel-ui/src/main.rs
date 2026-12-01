@@ -48,6 +48,7 @@ mod new_repo_dialog;
 mod palette;
 mod publish_dialog;
 mod quick_edit;
+mod release_dialog;
 mod repo_view;
 mod staging;
 mod startup;

@@ -491,7 +491,20 @@ impl Workspace {
             .children(self.ci_rerun_menu_item(&targets, cx))
             .children(self.auto_merge_menu_item(id, &targets, cx))
             .children(self.issue_menu_items(id, &targets, cx))
-            .child(self.forge_menu_item(id, targets, cx))
+            .child(self.forge_menu_item(id, targets.clone(), cx))
+            .child({
+                let label = if n > 1 {
+                    format!("New release of {n} repos…")
+                } else {
+                    "New release…".to_owned()
+                };
+                menu_item("menu-release", label, false, cx).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.menu = None;
+                        this.open_release(targets.clone(), window, cx);
+                    },
+                ))
+            })
             .children(self.worktree_menu_items(id, cx))
             .when(!is_worktree, |d| d.child(menu_separator(cx)))
             .when(!is_worktree, |d| {
