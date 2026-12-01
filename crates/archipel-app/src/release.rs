@@ -14,6 +14,8 @@ use regex::Regex;
 
 use crate::message::{follows_convention, is_generated, parse_header};
 
+pub mod bump;
+
 /// The placeholder of a tag format (`v{version}`).
 pub const VERSION_PLACEHOLDER: &str = "{version}";
 
