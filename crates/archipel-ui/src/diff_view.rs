@@ -1852,7 +1852,10 @@ mod tests {
         // Nothing left unstaged: it follows its changes.
         let before = [change("a", U, M)];
         let after = [change("a", M, U)];
-        assert_eq!(follow(&before, &after, "a", Unstaged), Some(("a".into(), Staged)));
+        assert_eq!(
+            follow(&before, &after, "a", Unstaged),
+            Some(("a".into(), Staged))
+        );
         assert_eq!(follow(&before, &[], "a", Unstaged), None);
     }
 }
