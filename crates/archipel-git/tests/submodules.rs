@@ -6,7 +6,7 @@
 use archipel_fixtures::TestRepo;
 use archipel_git::GitCli;
 use archipel_model::ports::{
-    IndexWriter, StatusReader, SubmoduleReader, SubmoduleWriter, WorktreeSnapshots,
+    IndexWriter, RefReader, StatusReader, SubmoduleReader, SubmoduleWriter, WorktreeSnapshots,
 };
 use archipel_model::requests::{SubmoduleAdd, SubmoduleUpdate};
 use archipel_model::{CancelToken, NoProgress, Oid, RepoPath};
@@ -139,7 +139,7 @@ fn discard_drops_changes_inside_a_submodule() {
 
 #[test]
 fn discard_removes_a_stale_submodule_folder() {
-    let (parent, _lib, _) = parent_with_submodule();
+    let (parent, _lib, pinned) = parent_with_submodule();
     // Back to a commit without the submodule: Git leaves its folder behind,
     // untracked (a nested repository `git clean -f` skips).
     parent.git(&["checkout", "-q", "HEAD~1"]).unwrap();
@@ -161,16 +161,15 @@ fn discard_removes_a_stale_submodule_folder() {
     // The module's clone stays under `.git/modules` for a later checkout.
     assert!(parent.path().join(".git/modules/libs/lib").is_dir());
 
-    // Undo brings the folder back, checked out as it was.
+    // Undo brings the folder back, checked out as it was. Checked through
+    // `cli`, which reads the machine's Git config like the checkout did
+    // (the fixtures force `core.autocrlf=false`; CI's Windows sets it).
     cli.restore_paths(&repo, snapshot.unwrap()).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(parent.path().join("libs/lib/lib.txt")).unwrap(),
-        "v1\n"
-    );
-    let sub_status =
-        archipel_fixtures::git(&parent.path().join("libs/lib"), &["status", "--porcelain"])
-            .unwrap();
-    assert!(sub_status.trim().is_empty(), "{sub_status}");
+    let restored = std::fs::read_to_string(parent.path().join("libs/lib/lib.txt")).unwrap();
+    assert_eq!(restored.trim_end(), "v1");
+    let sub = RepoPath::new(parent.path().join("libs/lib"));
+    assert_eq!(cli.resolve(&sub, "HEAD").unwrap(), Some(pinned));
+    assert!(cli.changes(&sub).unwrap().is_empty());
 }
 
 #[test]
