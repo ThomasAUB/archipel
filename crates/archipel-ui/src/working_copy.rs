@@ -44,9 +44,9 @@ pub(crate) trait WorkingCopy: Staging {
     }
 }
 
-/// Reads the working copy changes again. The open diff follows: read again
-/// while its file has changes on that side, moved to the other side once
-/// they all went there (file or hunks staged), else closed.
+/// Reads the working copy changes again. The open diff follows (see
+/// [`diff_view::follow`]): read again while its file has changes on that
+/// side, else moved to the file that took its place, else closed.
 pub(crate) fn load_changes<V: WorkingCopy>(v: &mut V, cx: &mut Context<V>) {
     let status = v.core().repo_actions().ports().status.clone();
     let path = v.repo_path().clone();
@@ -58,14 +58,15 @@ pub(crate) fn load_changes<V: WorkingCopy>(v: &mut V, cx: &mut Context<V>) {
             if !v.change_reads().is_current(read) {
                 return; // a later read started: it may see a newer state
             }
+            let before = v.changes().to_vec();
             match result {
                 Ok(changes) => v.set_changes(changes),
                 Err(e) => v.report(e, cx),
             }
             let open = v.worktree_diff().map(|d| (d.file.clone(), d.side));
             if let Some((file, side)) = open {
-                match diff_view::follow(v.changes(), &file, side) {
-                    Some(side) if v.follows_working_copy() => {
+                match diff_view::follow(&before, v.changes(), &file, side) {
+                    Some((file, side)) if v.follows_working_copy() => {
                         open_worktree_file(v, file, side, cx);
                     }
                     _ => v.show_worktree_diff(None),

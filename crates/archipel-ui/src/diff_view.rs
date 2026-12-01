@@ -1716,24 +1716,45 @@ pub(crate) fn worktree_files(changes: &[FileChange]) -> Vec<(String, DiffSide)> 
         .collect()
 }
 
+/// The files with changes on `side`, in the staging panel's order.
+fn side_files(changes: &[FileChange], side: DiffSide) -> impl Iterator<Item = &str> {
+    changes
+        .iter()
+        .filter(move |c| match side {
+            DiffSide::Staged => c.is_staged(),
+            DiffSide::Unstaged => c.is_unstaged(),
+        })
+        .map(|c| c.path.as_str())
+}
+
 /// Where the open diff of `file` on `side` goes once the working copy
-/// changed: the same side while the file has changes there, the other
-/// side once they all went there (file or hunks staged), else nowhere.
-pub(crate) fn follow(changes: &[FileChange], file: &str, side: DiffSide) -> Option<DiffSide> {
+/// changed from `before` to `after`: the same file while it has changes
+/// on that side; once they all left it (file or hunks staged, unstaged or
+/// discarded), the file that took its place in that side's list, as the
+/// panel's row under it did; that side emptied, the file on the other
+/// side once its changes went there; else nowhere.
+pub(crate) fn follow(
+    before: &[FileChange],
+    after: &[FileChange],
+    file: &str,
+    side: DiffSide,
+) -> Option<(String, DiffSide)> {
+    if side_files(after, side).any(|f| f == file) {
+        return Some((file.to_owned(), side));
+    }
+    let remaining: Vec<&str> = side_files(after, side).collect();
+    if let Some(at) = side_files(before, side).position(|f| f == file)
+        && let Some(last) = remaining.len().checked_sub(1)
+    {
+        return Some((remaining[at.min(last)].to_owned(), side));
+    }
     let other = match side {
         DiffSide::Staged => DiffSide::Unstaged,
         DiffSide::Unstaged => DiffSide::Staged,
     };
-    let has_changes = |side| {
-        changes.iter().any(|c| {
-            c.path == file
-                && match side {
-                    DiffSide::Staged => c.is_staged(),
-                    DiffSide::Unstaged => c.is_unstaged(),
-                }
-        })
-    };
-    [side, other].into_iter().find(|&s| has_changes(s))
+    side_files(after, other)
+        .any(|f| f == file)
+        .then(|| (file.to_owned(), other))
 }
 
 /// The file `delta` places from `file` on `side` in `files`, clamped to
@@ -1803,6 +1824,36 @@ mod tests {
         let e = Endings::of(&file(&[(Context, "x\r"), (Removed, "a\r"), (Added, "b\r")])).unwrap();
         assert_eq!(e.new, LineEnding::Crlf);
         assert!(!e.only);
+    }
+
+    fn change(path: &str, staged: ChangeKind, unstaged: ChangeKind) -> FileChange {
+        FileChange {
+            path: path.into(),
+            original_path: None,
+            state: archipel_model::changes::FileState::Tracked { staged, unstaged },
+        }
+    }
+
+    #[test]
+    fn a_staged_file_hands_its_diff_to_the_next_one() {
+        use ChangeKind::{Modified as M, Unmodified as U};
+        use DiffSide::{Staged, Unstaged};
+        let before = [change("a", U, M), change("b", U, M), change("c", U, M)];
+        let open = |after: &[FileChange], file| follow(&before, after, file, Unstaged);
+        // Partly staged: the diff stays on it.
+        let after = [change("a", M, M), change("b", U, M), change("c", U, M)];
+        assert_eq!(open(&after, "a"), Some(("a".into(), Unstaged)));
+        // Wholly staged: the file that took its row.
+        let after = [change("a", U, M), change("b", M, U), change("c", U, M)];
+        assert_eq!(open(&after, "b"), Some(("c".into(), Unstaged)));
+        // The last one: the one before it.
+        let after = [change("a", U, M), change("b", U, M), change("c", M, U)];
+        assert_eq!(open(&after, "c"), Some(("b".into(), Unstaged)));
+        // Nothing left unstaged: it follows its changes.
+        let before = [change("a", U, M)];
+        let after = [change("a", M, U)];
+        assert_eq!(follow(&before, &after, "a", Unstaged), Some(("a".into(), Staged)));
+        assert_eq!(follow(&before, &[], "a", Unstaged), None);
     }
 }
 
