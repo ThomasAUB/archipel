@@ -234,6 +234,7 @@ impl Workspace {
             StagingEvent::Publish(id, dir, branch) => {
                 self.open_publish(*id, dir, branch.clone(), window, cx);
             }
+            StagingEvent::ExitReflog => self.toggle_reflog(cx),
         }
     }
 }

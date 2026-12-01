@@ -81,7 +81,7 @@ impl Workspace {
 
     /// Shows or hides the reflog's lost commits in the commit graphs, then
     /// reloads the graph of every open repo view.
-    fn toggle_reflog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_reflog(&mut self, cx: &mut Context<Self>) {
         self.core
             .update_ui_state(|ui| ui.show_reflog = !ui.show_reflog);
         for view in self.repo_views.values() {

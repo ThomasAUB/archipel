@@ -263,6 +263,9 @@ pub enum StagingEvent {
     /// Open the Publish dialog for this branch of this repo, which has no
     /// remote yet.
     Publish(archipel_model::RepoId, std::path::PathBuf, String),
+    /// Stop showing the reflog in the commit graphs (the reflog banner's
+    /// Exit).
+    ExitReflog,
 }
 
 pub trait Staging: Sized + EventEmitter<StagingEvent> + 'static {
