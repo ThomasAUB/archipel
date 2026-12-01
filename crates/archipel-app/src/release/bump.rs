@@ -60,6 +60,19 @@ pub struct Applied {
     pub content: String,
     /// Lines rewritten plus blocks inserted.
     pub changes: usize,
+    /// The lines changed, in file order: the bump's diff.
+    pub lines: Vec<ChangedLine>,
+}
+
+/// A line a bump rewrites or inserts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedLine {
+    /// Line number in the bumped file (1-based).
+    pub line: usize,
+    /// The line it replaces; `None` for an inserted line.
+    pub old: Option<String>,
+    /// The line written.
+    pub new: String,
 }
 
 /// A copy of the old version left in a file no rule covers.
@@ -611,6 +624,8 @@ pub fn apply_bump_rules(
     let original: Vec<&str> = content.lines().collect();
     let mut lines: Vec<String> = original.iter().map(|&l| l.to_owned()).collect();
     let mut changes = 0;
+    // (0-based line in the bumped file, old line, new line).
+    let mut diff: Vec<(usize, Option<String>, String)> = Vec::new();
     let rules: Vec<&BumpRule> = rules.iter().filter(|r| r.file == path).collect();
     let line_rules: Vec<(&BumpRule, Regex)> = rules
         .iter()
@@ -632,6 +647,7 @@ pub fn apply_bump_rules(
             let counter = caps.get(1).and_then(|m| m.as_str().parse().ok());
             let rendered = render(&rule.pattern, cx, counter);
             if rendered != *line {
+                diff.push((i, Some((*line).to_owned()), rendered.clone()));
                 lines[i] = rendered;
                 changes += 1;
             }
@@ -660,6 +676,15 @@ pub fn apply_bump_rules(
                 })
         };
         if let Some(at) = at {
+            for c in diff.iter_mut().filter(|c| c.0 >= at) {
+                c.0 += block.len();
+            }
+            diff.extend(
+                block
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &l)| (at + k, None, l.to_owned())),
+            );
             lines.splice(at..at, block.iter().map(|&l| l.to_owned()));
             changes += 1;
         }
@@ -668,9 +693,18 @@ pub fn apply_bump_rules(
     if content.ends_with('\n') {
         out.push_str(newline);
     }
+    diff.sort_by_key(|c| c.0);
     Applied {
         content: out,
         changes,
+        lines: diff
+            .into_iter()
+            .map(|(i, old, new)| ChangedLine {
+                line: i + 1,
+                old,
+                new,
+            })
+            .collect(),
     }
 }
 
@@ -708,6 +742,8 @@ mod tests;
 pub struct BumpEdits {
     /// The files the rules change.
     pub edits: Vec<FileEdit>,
+    /// The lines each edit changes (same order as `edits`): the diff.
+    pub lines: Vec<Vec<ChangedLine>>,
     /// Files with rules that changed nothing (already bumped, or the
     /// rules no longer match): worth a warning.
     pub unchanged: Vec<String>,
@@ -743,6 +779,7 @@ pub fn bump_edits(
         if applied.changes == 0 || applied.content == text {
             out.unchanged.push(file.to_owned());
         } else {
+            out.lines.push(applied.lines);
             out.edits.push(FileEdit {
                 path: file.to_owned(),
                 contents: applied.content.into_bytes(),
@@ -751,4 +788,91 @@ pub fn bump_edits(
         }
     }
     out
+}
+
+/// A version number in text (`1.2.3`, `1.2.3-rc.1`).
+static VERSION_TEXT: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?").ok());
+
+/// The versions written in `text`, not part of a longer number.
+fn versions_in(text: &str) -> Vec<Version> {
+    let Some(re) = VERSION_TEXT.as_ref() else {
+        return Vec::new();
+    };
+    re.find_iter(text)
+        .filter(|m| {
+            let before = text[..m.start()].chars().next_back();
+            let after = text[m.end()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_digit() || c == '.')
+                && !after.is_some_and(|c| c.is_ascii_digit())
+        })
+        .filter_map(|m| Version::parse(m.as_str()))
+        .collect()
+}
+
+/// The release a bump commit made, from its `diff` and `message`: the
+/// version its removed lines hold the most (the old one) and the higher
+/// version its added lines hold the most (the new one), the message's own
+/// version first. `None` when the commit changes no version.
+#[must_use]
+pub fn template_versions(diff: &[FileDiff], message: &str) -> Option<(Version, Version)> {
+    let mut removed: Vec<(Version, usize)> = Vec::new();
+    let mut added: Vec<(Version, usize)> = Vec::new();
+    let count =
+        |list: &mut Vec<(Version, usize)>, v: Version| match list.iter_mut().find(|(x, _)| *x == v)
+        {
+            Some((_, n)) => *n += 1,
+            None => list.push((v, 1)),
+        };
+    for line in diff.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines) {
+        let list = match line.origin {
+            LineOrigin::Removed => &mut removed,
+            LineOrigin::Added => &mut added,
+            LineOrigin::Context => continue,
+        };
+        for v in versions_in(&line.content) {
+            count(list, v);
+        }
+    }
+    let most = |list: &[(Version, usize)], keep: &dyn Fn(&Version) -> bool| {
+        list.iter()
+            .filter(|(v, _)| keep(v))
+            .max_by_key(|(_, n)| *n)
+            .map(|(v, _)| v.clone())
+    };
+    let in_added = |v: &Version| added.iter().any(|(x, _)| x == v);
+    let in_removed = |v: &Version| removed.iter().any(|(x, _)| x == v);
+    let old = most(&removed, &|v| !in_added(v))?;
+    let new = versions_in(message)
+        .into_iter()
+        .find(|v| in_added(v) && *v > old)
+        .or_else(|| most(&added, &|v| !in_removed(v) && *v > old))?;
+    Some((old, new))
+}
+
+/// The lines still holding the `old` version after the bump, among the
+/// `hits` of a search for it (`(path, line, text)`), in files no rule
+/// covers: copies the rules miss. At most `limit`.
+#[must_use]
+pub fn leftover_hits(
+    hits: &[(String, usize, String)],
+    rules: &[BumpRule],
+    old: &Version,
+    limit: usize,
+) -> Vec<(String, Leftover)> {
+    let needle = old.to_string();
+    hits.iter()
+        .filter(|(path, _, _)| !rules.iter().any(|r| r.file == *path))
+        .filter(|(_, _, text)| !bounded_matches(text, &needle).is_empty())
+        .take(limit)
+        .map(|(path, line, text)| {
+            (
+                path.clone(),
+                Leftover {
+                    line: *line,
+                    text: text.trim().to_owned(),
+                },
+            )
+        })
+        .collect()
 }

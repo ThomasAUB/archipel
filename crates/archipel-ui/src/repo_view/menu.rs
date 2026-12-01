@@ -58,6 +58,8 @@ pub(super) enum MenuAction {
     Name(NameForm),
     /// Opens the New release dialog on this repo.
     NewRelease,
+    /// Learns the release's bump rules from this commit.
+    UseAsTemplate(Oid),
     Checkout(CheckoutTarget),
     /// Cherry-picks these commits one by one, oldest first.
     CherryPick(Vec<Oid>),
@@ -222,8 +224,9 @@ fn commit_entries(oid: Oid, refs: &[RefTip], current: Option<&str>) -> Vec<MenuE
         item("New tag here…", A::Name(NameForm::Tag(oid))),
     ];
     if refs.iter().any(|r| r.kind == RefKind::Head) {
-        out.push(item("New release…", A::NewRelease));
+        out.push(item("Release from here…", A::NewRelease));
     }
+    out.push(item("Use as release template", A::UseAsTemplate(oid)));
     out.extend([
         item(
             "Checkout (detached)",
@@ -863,6 +866,7 @@ impl RepoView {
             }
             MenuAction::RemoveWorktree(id) => cx.emit(StagingEvent::RemoveWorktree(id)),
             MenuAction::NewRelease => cx.emit(StagingEvent::NewRelease(self.path.id())),
+            MenuAction::UseAsTemplate(oid) => self.use_as_template(oid, window, cx),
             MenuAction::ChangeRemoteUrl(branch) => {
                 cx.emit(StagingEvent::ChangeRemoteUrl(self.path.id(), branch));
             }
@@ -906,6 +910,51 @@ impl RepoView {
             }))
             .children(rows);
         Some(popup_at(position, menu).into_any_element())
+    }
+}
+
+impl RepoView {
+    /// Learns the release's bump rules from `commit` and says how it went.
+    fn use_as_template(&mut self, commit: Oid, window: &mut Window, cx: &mut Context<Self>) {
+        let (core, repo) = (self.core.clone(), self.path.id());
+        let handle = self
+            .core
+            .scheduler()
+            .runtime()
+            .spawn(async move { core.use_release_template(repo, commit).await });
+        self.status = Some(format!(
+            "Learning the release template from {}…",
+            commit.short(7)
+        ));
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |v, cx| {
+                v.status = Some(match result {
+                    Ok(Ok(l)) => {
+                        let uncovered = if l.unmatched.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "; {} file(s) changed in ways no rule covers",
+                                l.unmatched.len()
+                            )
+                        };
+                        format!(
+                            "Release template: {} rules learned from {} ({} → {}){uncovered}",
+                            l.rules.len(),
+                            l.from,
+                            l.old,
+                            l.new
+                        )
+                    }
+                    Ok(Err(e)) => e.to_string(),
+                    Err(e) => e.to_string(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 

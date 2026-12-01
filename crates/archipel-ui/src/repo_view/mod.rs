@@ -458,6 +458,18 @@ impl RepoView {
             )
             .child(actions)
             .child(
+                staging::small(icon_text_button("r-release", IconName::Tag, "Release", cx))
+                    .tooltip(|_, cx| {
+                        TextTooltip::view(
+                            &["New release: version, notes, tag, forge release".into()],
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        cx.emit(StagingEvent::NewRelease(v.path.id()));
+                    })),
+            )
+            .child(
                 div()
                     .flex_1()
                     .min_w_0()

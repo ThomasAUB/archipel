@@ -317,6 +317,19 @@ pub trait TreeReader: Send + Sync {
     /// copy (tracked files and untracked ones not ignored), sorted by path.
     /// Submodules are listed as entries, not walked into.
     fn list_files(&self, repo: &RepoPath, commit: Option<Oid>) -> Result<Vec<TreeEntry>, GitError>;
+    /// The lines of the tracked text files of the working copy holding
+    /// `text` (taken literally), as `(path, line number, line)`, at most
+    /// `limit`: the copies of an old version left after a release's bump.
+    /// None by default.
+    fn search_text(
+        &self,
+        repo: &RepoPath,
+        text: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, usize, String)>, GitError> {
+        let _ = (repo, text, limit);
+        Ok(Vec::new())
+    }
     /// The bytes of `path` in the tree of `commit`.
     fn read_blob(&self, repo: &RepoPath, commit: Oid, path: &str) -> Result<Vec<u8>, GitError>;
     /// The bytes of `path` as staged in the index (stage 0).

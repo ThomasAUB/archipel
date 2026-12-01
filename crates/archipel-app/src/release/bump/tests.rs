@@ -413,3 +413,71 @@ fn bump_edits_change_each_file_once() {
     assert_eq!(edits.unchanged, ["done.txt"]);
     assert_eq!(edits.unreadable, ["gone.txt", "bin.dat"]);
 }
+
+#[test]
+fn bumps_say_which_lines_they_change() {
+    let rules = [
+        BumpRule {
+            file: "CHANGELOG.md".into(),
+            kind: BumpKind::Block,
+            pattern: "## {version}\n".into(),
+            anchors: vec!["# Changelog".into()],
+        },
+        BumpRule {
+            file: "CHANGELOG.md".into(),
+            kind: BumpKind::Line,
+            pattern: "Latest: {version}".into(),
+            anchors: Vec::new(),
+        },
+    ];
+    let (old, new) = (v("1.2.3"), v("1.3.0"));
+    let text = "# Changelog\n\nLatest: 1.2.3\n\n## 1.2.3\n";
+    let applied = apply_bump_rules("CHANGELOG.md", text, &rules, &cx(&old, &new));
+    assert_eq!(
+        applied.content,
+        "# Changelog\n\n## 1.3.0\n\nLatest: 1.3.0\n\n## 1.2.3\n"
+    );
+    let lines: Vec<(usize, Option<&str>, &str)> = applied
+        .lines
+        .iter()
+        .map(|c| (c.line, c.old.as_deref(), c.new.as_str()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (3, None, "## 1.3.0"),
+            (4, None, ""),
+            (5, Some("Latest: 1.2.3"), "Latest: 1.3.0"),
+        ]
+    );
+}
+
+#[test]
+fn finds_the_release_of_a_template_commit() {
+    let diff = parse_diff(D224256);
+    let found = template_versions(&diff, "Bump version to 0.14.0");
+    assert_eq!(found, Some((v("0.13.1"), v("0.14.0"))));
+    assert_eq!(
+        template_versions(&diff[..0], "Bump version to 0.14.0"),
+        None
+    );
+}
+
+#[test]
+fn leftover_hits_skip_files_with_rules() {
+    let rules = [BumpRule {
+        file: "Cargo.toml".into(),
+        kind: BumpKind::Line,
+        pattern: "version = \"{version}\"".into(),
+        anchors: Vec::new(),
+    }];
+    let hits = vec![
+        ("Cargo.toml".to_owned(), 3, "version = \"1.2.3\"".to_owned()),
+        ("README.md".to_owned(), 7, "Install 1.2.3 now".to_owned()),
+        ("README.md".to_owned(), 9, "Needs 11.2.3".to_owned()),
+    ];
+    let left = leftover_hits(&hits, &rules, &v("1.2.3"), 10);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].0, "README.md");
+    assert_eq!(left[0].1.line, 7);
+}

@@ -12,6 +12,35 @@ use super::GitCli;
 use super::runner::{Cmd, CmdKind};
 
 impl TreeReader for GitCli {
+    fn search_text(
+        &self,
+        repo: &RepoPath,
+        text: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, usize, String)>, GitError> {
+        // `-z`: `path NUL line NUL text`, whatever the path holds.
+        let out = self.runner.run(
+            Cmd::new(
+                repo.as_path(),
+                CmdKind::Read,
+                &["grep", "-n", "-I", "-F", "-z", "--no-color", "-e"],
+            )
+            .arg(text)
+            .arg("--")
+            .ok_codes(&[0, 1]),
+        )?;
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let mut parts = l.splitn(3, '\0');
+                let path = parts.next()?;
+                let line = parts.next()?.parse().ok()?;
+                Some((path.to_owned(), line, parts.next()?.to_owned()))
+            })
+            .take(limit)
+            .collect())
+    }
+
     fn list_files(&self, repo: &RepoPath, commit: Option<Oid>) -> Result<Vec<TreeEntry>, GitError> {
         let run = |args: &[&str]| {
             self.runner
