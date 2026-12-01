@@ -46,6 +46,9 @@ pub struct GraphOptions {
     /// `open` returns as soon as they are ready (or the walk ended), and they
     /// are all the view serves until the build completes.
     pub stream_rows: usize,
+    /// Also walk from the commits only `HEAD`'s reflog reaches
+    /// ([`RefReader::reflog_tips`](archipel_model::ports::RefReader::reflog_tips)).
+    pub show_reflog: bool,
 }
 
 impl GraphOptions {
@@ -66,6 +69,7 @@ impl GraphOptions {
             walk_order: WalkOrder::Date,
             search_chunk_rows: Self::DEFAULT_SEARCH_CHUNK_ROWS,
             stream_rows: Self::DEFAULT_STREAM_ROWS,
+            show_reflog: false,
         }
     }
 
@@ -334,6 +338,17 @@ impl HistoryView {
         }
     }
 
+    /// The refs the walk starts from, with the reflog's lost commits when
+    /// shown ([`GraphOptions::show_reflog`]).
+    fn tips(&self, repo: &RepoPath) -> Result<Vec<RefTip>, GraphError> {
+        let mut tips = self.refs.ref_tips(repo)?;
+        if self.options.show_reflog {
+            let lost = self.refs.reflog_tips(repo, &tips)?;
+            tips.extend(lost);
+        }
+        Ok(tips)
+    }
+
     /// Path of the topology cache file of `repo`.
     #[must_use]
     pub fn cache_path(&self, repo: &RepoPath) -> PathBuf {
@@ -351,7 +366,7 @@ impl HistoryView {
         cancel: &CancelToken,
     ) -> Result<OpenReport, GraphError> {
         self.unload();
-        let tips = self.refs.ref_tips(repo)?;
+        let tips = self.tips(repo)?;
         let meta = self.caches.create(
             format!("{META_CACHE_NAME}:{}", repo.id()),
             self.options.meta_cache_bytes,
@@ -400,12 +415,10 @@ impl HistoryView {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<RefreshOutcome, GraphError> {
-        self.loaded
-            .as_ref()
-            .ok_or(GraphError::NotOpen)?
-            .wait_ready(progress)?;
+        let open = self.loaded.as_ref().ok_or(GraphError::NotOpen)?;
+        open.wait_ready(progress)?;
+        let tips = self.tips(&open.repo.clone())?;
         let loaded = self.loaded.as_mut().ok_or(GraphError::NotOpen)?;
-        let tips = self.refs.ref_tips(&loaded.repo)?;
         let key = topology::topology_key(&loaded.repo, self.options.walk_order, &tips);
         if key == loaded.key {
             if tips == loaded.tips {
@@ -759,6 +772,7 @@ fn kind_rank(kind: RefKind) -> u8 {
         RefKind::RemoteBranch => 2,
         RefKind::Tag => 3,
         RefKind::Stash => 4,
+        RefKind::Reflog => 5,
     }
 }
 

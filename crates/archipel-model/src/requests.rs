@@ -75,7 +75,7 @@ impl CheckoutTarget {
                     Some(_) => Some(Self::Branch(name.to_owned())),
                 }
             }
-            RefKind::Tag => Some(Self::Detached(tip.target)),
+            RefKind::Tag | RefKind::Reflog => Some(Self::Detached(tip.target)),
             RefKind::Head | RefKind::Stash => None,
         }
     }

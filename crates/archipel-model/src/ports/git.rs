@@ -49,6 +49,15 @@ pub trait RefReader: Send + Sync {
     fn tags(&self, repo: &RepoPath) -> Result<Vec<TagInfo>, GitError>;
     /// Every ref pointing into the history (graph badges), including `HEAD`.
     fn ref_tips(&self, repo: &RepoPath) -> Result<Vec<RefTip>, GitError>;
+    /// The commits `HEAD`'s reflog reaches and none of `tips` does, as
+    /// [`RefKind::Reflog`](crate::refs::RefKind::Reflog) tips: the latest
+    /// of each lost line of history (the others are its ancestors), named
+    /// after its most recent reflog entry (`HEAD@{3}`), newest first.
+    /// None without a reflog.
+    fn reflog_tips(&self, repo: &RepoPath, tips: &[RefTip]) -> Result<Vec<RefTip>, GitError> {
+        let _ = (repo, tips);
+        Ok(Vec::new())
+    }
     /// Resolves a revision (`HEAD`, a branch, a short id…) to a commit.
     fn resolve(&self, repo: &RepoPath, rev: &str) -> Result<Option<Oid>, GitError>;
     /// Records `HEAD` and the given full ref names (for the undo journal).

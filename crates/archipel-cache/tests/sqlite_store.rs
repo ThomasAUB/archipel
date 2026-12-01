@@ -78,6 +78,7 @@ fn ui_state() -> UiState {
         hidden_repos: vec![RepoId(9)],
         show_hidden: true,
         show_dependency_tree: true,
+        show_reflog: true,
         collapsed_nodes: vec!["k".into()],
         collapsed_categories: vec!["libs".into()],
         collapsed_ref_sections: vec!["TAGS".into()],

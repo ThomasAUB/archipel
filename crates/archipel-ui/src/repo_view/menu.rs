@@ -469,7 +469,7 @@ fn ref_entries(
                 A::DeleteRemoteTag(name.clone()),
             ));
         }
-        RefKind::Head | RefKind::Stash => {}
+        RefKind::Head | RefKind::Stash | RefKind::Reflog => {}
     }
     out.push(MenuEntry::Separator);
     out.push(item("Copy name", A::Copy(name.clone())));

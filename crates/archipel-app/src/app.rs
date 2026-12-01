@@ -442,15 +442,20 @@ impl App {
         &self.batches
     }
 
-    /// A new commit-graph view for a repo tab (open it on a worker thread).
+    /// A new commit-graph view for a repo tab (open it on a worker thread),
+    /// showing the reflog when the project's UI state says so.
     #[must_use]
     pub fn history_view(&self) -> archipel_graph::HistoryView {
+        let options = archipel_graph::GraphOptions {
+            show_reflog: self.ui_state().is_some_and(|ui| ui.show_reflog),
+            ..archipel_graph::GraphOptions::from_settings(&self.settings)
+        };
         archipel_graph::HistoryView::new(
             self.services.git.history.clone(),
             self.services.git.refs.clone(),
             self.services.caches.clone(),
             self.services.cache_dir.join("graph"),
-            archipel_graph::GraphOptions::from_settings(&self.settings),
+            options,
         )
     }
 

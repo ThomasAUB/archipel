@@ -330,6 +330,12 @@ impl RepoView {
                             d.bg(color(cx, T::Accent))
                                 .text_color(color(cx, T::AccentFg))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        } else if r.kind == RefKind::Reflog {
+                            // A lost commit: no ref holds it any more.
+                            d.border_1()
+                                .border_color(color(cx, T::Border))
+                                .text_color(color(cx, T::FgSubtle))
+                                .italic()
                         } else {
                             d.bg(color(cx, T::AccentSubtle))
                                 .text_color(color(cx, T::AccentText))
