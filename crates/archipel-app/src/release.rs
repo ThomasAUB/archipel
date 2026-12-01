@@ -540,27 +540,6 @@ pub fn commit_message(settings: &ProjectSettings, version: &Version) -> String {
         .replace(VERSION_PLACEHOLDER, &version.to_string())
 }
 
-/// What releasing a repo does: the bump `edits` committed with the
-/// project's message, then the annotated tag `tag` carrying the release
-/// `notes`, pushed when `push`.
-#[must_use]
-pub fn release_request(
-    settings: &ProjectSettings,
-    version: &Version,
-    tag: String,
-    notes: String,
-    edits: Vec<archipel_ops::FileEdit>,
-    push: bool,
-) -> archipel_ops::ReleaseRequest {
-    archipel_ops::ReleaseRequest {
-        edits,
-        commit_message: commit_message(settings, version),
-        tag,
-        tag_message: notes,
-        push,
-    }
-}
-
 /// The forge release of `tag`: titled by the tag, a draft when the
 /// project says so, a pre-release for a pre-release version.
 #[must_use]
@@ -577,6 +556,27 @@ pub fn forge_release_draft(
         draft: settings.release_draft,
         prerelease: version.is_prerelease(),
     }
+}
+
+/// `YYYY-MM-DD` of `time` (UTC), for `{date}` in bump rules.
+#[must_use]
+pub fn iso_date(time: archipel_model::Timestamp) -> String {
+    jiff::Timestamp::from_second(time.0).map_or_else(
+        |_| "1970-01-01".to_owned(),
+        |t| t.to_zoned(jiff::tz::TimeZone::UTC).date().to_string(),
+    )
+}
+
+/// The unreleased commits a `git describe --tags` output tells
+/// (`v1.2.0-5-gabc1234`): the release tag and the count after it. `None`
+/// when `HEAD` is the release itself or the tag is not a version.
+#[must_use]
+pub fn unreleased_since(describe: &str) -> Option<(&str, u32)> {
+    let mut parts = describe.trim().rsplitn(3, '-');
+    let hash = parts.next()?;
+    let count = parts.next()?.parse().ok()?;
+    let tag = parts.next()?;
+    (hash.starts_with('g') && count > 0 && split_tag(tag).is_some()).then_some((tag, count))
 }
 
 #[cfg(test)]

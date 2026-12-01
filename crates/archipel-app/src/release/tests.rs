@@ -312,3 +312,19 @@ fn the_forge_release_follows_the_settings_and_version() {
     assert!(draft.draft && draft.prerelease);
     assert_eq!(draft.notes, "notes");
 }
+
+#[test]
+fn dates_and_unreleased_counts() {
+    use archipel_model::Timestamp;
+
+    assert_eq!(iso_date(Timestamp(0)), "1970-01-01");
+    assert_eq!(iso_date(Timestamp(1_796_083_200)), "2026-12-01");
+    assert_eq!(iso_date(Timestamp(951_782_400)), "2000-02-29");
+    assert_eq!(unreleased_since("v1.2.0-5-gabc1234"), Some(("v1.2.0", 5)));
+    assert_eq!(
+        unreleased_since("app-v2-1.0.0-12-g0f0f0f0"),
+        Some(("app-v2-1.0.0", 12))
+    );
+    assert_eq!(unreleased_since("v1.2.0"), None);
+    assert_eq!(unreleased_since("nightly-3-gabc"), None);
+}

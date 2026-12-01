@@ -56,6 +56,8 @@ pub(super) enum MenuTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum MenuAction {
     Name(NameForm),
+    /// Opens the New release dialog on this repo.
+    NewRelease,
     Checkout(CheckoutTarget),
     /// Cherry-picks these commits one by one, oldest first.
     CherryPick(Vec<Oid>),
@@ -218,6 +220,11 @@ fn commit_entries(oid: Oid, refs: &[RefTip], current: Option<&str>) -> Vec<MenuE
     let mut out = vec![
         item("New branch here…", A::Name(NameForm::Branch(Some(oid)))),
         item("New tag here…", A::Name(NameForm::Tag(oid))),
+    ];
+    if refs.iter().any(|r| r.kind == RefKind::Head) {
+        out.push(item("New release…", A::NewRelease));
+    }
+    out.extend([
         item(
             "Checkout (detached)",
             A::Checkout(CheckoutTarget::Detached(oid)),
@@ -225,7 +232,7 @@ fn commit_entries(oid: Oid, refs: &[RefTip], current: Option<&str>) -> Vec<MenuE
         MenuEntry::Separator,
         item("Cherry-pick", A::CherryPick(vec![oid])),
         item("Revert", A::Revert(oid)),
-    ];
+    ]);
     // Squashes rewrite the current branch: offered on any commit, refused
     // (with the reason) off its first-parent history.
     out.push(item(
@@ -855,6 +862,7 @@ impl RepoView {
                 cx.emit(StagingEvent::NewWorktree(self.path.id(), start));
             }
             MenuAction::RemoveWorktree(id) => cx.emit(StagingEvent::RemoveWorktree(id)),
+            MenuAction::NewRelease => cx.emit(StagingEvent::NewRelease(self.path.id())),
             MenuAction::ChangeRemoteUrl(branch) => {
                 cx.emit(StagingEvent::ChangeRemoteUrl(self.path.id(), branch));
             }

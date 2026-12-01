@@ -132,6 +132,50 @@ pub trait HistoryReader: Send + Sync {
         ancestor: Oid,
         descendant: Oid,
     ) -> Result<bool, GitError>;
+
+    /// The commits reachable from `tip` and not from `since` (`since..tip`,
+    /// all of `tip`'s history when `None`), newest first, at most `limit`:
+    /// the unreleased commits of a release. The default walks the whole
+    /// topology; a backend answers it with one `git log`.
+    fn commits_between(
+        &self,
+        repo: &RepoPath,
+        since: Option<Oid>,
+        tip: Oid,
+        limit: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CommitText>, GitError> {
+        let mut order = Vec::new();
+        let mut parents = std::collections::HashMap::new();
+        self.walk_topology(
+            repo,
+            WalkOrder::Topological,
+            &mut |node| {
+                order.push(node.oid);
+                parents.insert(node.oid, node.parents);
+                ControlFlow::Continue(())
+            },
+            cancel,
+        )?;
+        let reach = |start: Oid| {
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![start];
+            while let Some(oid) = stack.pop() {
+                if seen.insert(oid) {
+                    stack.extend(parents.get(&oid).into_iter().flatten().copied());
+                }
+            }
+            seen
+        };
+        let wanted = reach(tip);
+        let excluded = since.map(reach).unwrap_or_default();
+        let oids: Vec<Oid> = order
+            .into_iter()
+            .filter(|o| wanted.contains(o) && !excluded.contains(o))
+            .take(limit)
+            .collect();
+        self.commit_texts(repo, &oids)
+    }
 }
 
 /// Per-commit line statistics, for churn statistics.

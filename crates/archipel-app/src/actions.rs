@@ -688,6 +688,11 @@ impl ActionRegistry {
             with_project,
         ));
         r.register(ui(
+            "release.new",
+            "New release… of selected repos (all when none): version, notes, tag, forge release",
+            with_project,
+        ));
+        r.register(ui(
             "forge.clone",
             "Clone repositories from a forge account…",
             with_project,
