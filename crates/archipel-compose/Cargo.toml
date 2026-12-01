@@ -25,6 +25,7 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+archipel-model = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 
 [lints]

@@ -279,10 +279,15 @@ pub fn conventional_bump<S: AsRef<str>>(messages: &[S], types: &[String]) -> Opt
         .iter()
         .map(|m| m.as_ref().lines().next().unwrap_or_default())
         .collect();
-    if !follows_convention(&subjects, types) {
-        return None;
-    }
-    let bump = messages
+    follows_convention(&subjects, types).then(|| commits_bump(messages))
+}
+
+/// The bump the commit `messages` of a Conventional Commits repo call for:
+/// `!` or `BREAKING CHANGE:` → major, `feat` → minor, anything else →
+/// patch.
+#[must_use]
+pub fn commits_bump<S: AsRef<str>>(messages: &[S]) -> Bump {
+    messages
         .iter()
         .map(AsRef::as_ref)
         .filter(|m| !is_generated(m))
@@ -296,8 +301,7 @@ pub fn conventional_bump<S: AsRef<str>>(messages: &[S], types: &[String]) -> Opt
             }
         })
         .max()
-        .unwrap_or(Bump::Patch);
-    Some(bump)
+        .unwrap_or(Bump::Patch)
 }
 
 /// Suggests the next version after `latest` (`None`: no release yet, the
@@ -310,13 +314,32 @@ pub fn next_version<S: AsRef<str>>(
     messages: &[S],
     types: &[String],
 ) -> NextVersion {
-    let found = conventional_bump(messages, types);
-    let mut bump = found.unwrap_or(Bump::Patch);
+    let subjects: Vec<&str> = messages
+        .iter()
+        .map(|m| m.as_ref().lines().next().unwrap_or_default())
+        .collect();
+    suggest_version(latest, messages, follows_convention(&subjects, types))
+}
+
+/// [`next_version`] for a repo known to follow Conventional Commits or
+/// not (`conventional`), told by more history than the commit `messages`
+/// of the release: a release of one or two commits is too few to tell.
+#[must_use]
+pub fn suggest_version<S: AsRef<str>>(
+    latest: Option<&Version>,
+    messages: &[S],
+    conventional: bool,
+) -> NextVersion {
+    let mut bump = if conventional {
+        commits_bump(messages)
+    } else {
+        Bump::Patch
+    };
     let Some(latest) = latest else {
         return NextVersion {
             version: FIRST_VERSION,
             bump,
-            conventional: found.is_some(),
+            conventional,
         };
     };
     if latest.major == 0 {
@@ -328,7 +351,7 @@ pub fn next_version<S: AsRef<str>>(
     NextVersion {
         version: latest.bump(bump),
         bump,
-        conventional: found.is_some(),
+        conventional,
     }
 }
 

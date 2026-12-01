@@ -52,7 +52,8 @@ pub use app::{
     PublishOutcome, PublishTarget, PullRequestOutcome, PullRequestPlan, PullRequestTarget,
     ReleaseCandidate, ReleaseOutcome, ReleasePlan, ReleasePreview, RepoInsights, RepoIssues,
     RepoPullRequests, Services, SetMemberPlan, SetMemberState, SetRepoInfo, SetReport,
-    UpdateInstall, clone_dir_name, file_project_id, initials, publish_name, split_clone_urls,
+    UpdateInstall, clone_dir_name, file_project_id, initials, publish_name, release_summary,
+    split_clone_urls,
 };
 pub use archipel_stats::{BranchRow, BranchesView, DEFAULT_STALE_BRANCH_DAYS};
 /// Repository statistics (issue #93).

@@ -143,6 +143,7 @@ fn compose_and_open(
         credential_helper: std::env::current_exe()
             .ok()
             .map(|exe| archipel_compose::credential_helper_command(&exe)),
+        ..ComposeOptions::default()
     };
     let composition = archipel_compose::compose_with(dirs, options)?;
     for (step, d) in &composition.timings {
