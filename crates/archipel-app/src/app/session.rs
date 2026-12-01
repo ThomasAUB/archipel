@@ -307,20 +307,10 @@ impl App {
                         if let Some(w) = row.worktree.as_mut() {
                             w.listed = true;
                         }
-                        s.def.repos.push(RepoEntry {
-                            path: p.clone(),
-                            alias: None,
-                            category: None,
-                            copy_to_worktrees: Vec::new(),
-                        });
+                        s.def.repos.push(RepoEntry::new(p.clone()));
                         continue;
                     }
-                    let entry = RepoEntry {
-                        path: p.clone(),
-                        alias: None,
-                        category: None,
-                        copy_to_worktrees: Vec::new(),
-                    };
+                    let entry = RepoEntry::new(p.clone());
                     s.rows
                         .push(new_row(&entry, RepoStatus::Loading, true, &s.ui));
                     s.def.repos.push(entry);

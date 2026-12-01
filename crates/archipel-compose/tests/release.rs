@@ -1,7 +1,7 @@
 //! New release… on a real repository (issue #142): the release read from
 //! the tags and commits, bump rules learned from the last bump commit, the
 //! preview, then the release itself (bump commit, tag, push) and the rules
-//! saved to the project.
+//! saved to the repo's entry.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use archipel_app::release::Version;
 use archipel_app::{App, ReleasePlan};
 use archipel_compose::{AppDirs, Composition, compose};
+use archipel_model::project::RepoEntry;
+use archipel_model::release::{BumpKind, BumpRule};
 use archipel_ops::PushState;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -98,6 +100,11 @@ impl Env {
         }
     }
 
+    /// The project file's entry of the repo.
+    fn entry(&self) -> RepoEntry {
+        self.app().project().unwrap().1.repos[0].clone()
+    }
+
     fn block_on<T>(&self, f: impl Future<Output = T>) -> T {
         self.app().scheduler().runtime().block_on(f)
     }
@@ -134,18 +141,15 @@ fn releases_a_repo_with_rules_learned_from_its_last_bump() {
     assert_eq!(preview.bump.edits.len(), 1);
     assert_eq!(preview.bump.edits[0].path, "Cargo.toml");
 
-    let learned = Some((c.rules.clone(), c.commit_message.clone()));
     let outcomes = e
-        .block_on(app.release(
-            vec![ReleasePlan {
-                repo: c.repo,
-                version,
-                preview,
-                push: true,
-                forge: None,
-            }],
-            learned,
-        ))
+        .block_on(app.release(vec![ReleasePlan {
+            repo: c.repo,
+            version,
+            preview,
+            push: true,
+            forge: None,
+            learned: Some((c.rules.clone(), c.commit_message.clone())),
+        }]))
         .unwrap();
     let released = outcomes[0].result.as_ref().unwrap();
     assert_eq!(released.push, PushState::Pushed("origin".into()));
@@ -162,14 +166,17 @@ fn releases_a_repo_with_rules_learned_from_its_last_bump() {
         git(&e.repo, &["rev-parse", "HEAD"])
     );
 
-    // The rules learned were saved to the project: the next release uses
-    // them without learning.
-    let saved = app.project_settings();
-    assert!(!saved.release_bump.is_empty());
+    // The rules learned were saved to the repo, not the project: the next
+    // release uses them without learning.
+    let saved = e.entry();
+    assert_eq!(saved.release_bump, c.rules);
     assert_eq!(
         saved.release_commit_message.as_deref(),
         Some("Bump version to {version}")
     );
+    let project = app.project_settings();
+    assert!(project.release_bump.is_empty());
+    assert_eq!(project.release_commit_message, None);
     let again = e.block_on(app.release_candidates(&[])).unwrap();
     assert_eq!(again[0].latest.as_ref().unwrap().0, "v0.3.0");
     assert!(again[0].commits.is_empty());
@@ -202,7 +209,7 @@ fn a_picked_template_warnings_leftovers_and_the_bump_diff() {
         ("0.1.0".to_owned(), "0.2.0".to_owned())
     );
     assert!(!learned.rules.is_empty());
-    let saved = app.project_settings();
+    let saved = e.entry();
     assert_eq!(saved.release_bump, learned.rules);
     assert_eq!(
         saved.release_commit_message.as_deref(),
@@ -216,7 +223,8 @@ fn a_picked_template_warnings_leftovers_and_the_bump_diff() {
     );
 
     let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
-    assert_eq!(c.learned_from, None, "the project's rules are used");
+    assert_eq!(c.learned_from, None, "the repo's rules are used");
+    assert_eq!(c.rules, learned.rules);
     assert!(
         c.warnings
             .iter()
@@ -243,4 +251,74 @@ fn a_picked_template_warnings_leftovers_and_the_bump_diff() {
     assert_eq!(p.leftovers.len(), 1, "{:?}", p.leftovers);
     assert_eq!(p.leftovers[0].0, "README.md");
     assert_eq!(p.leftovers[0].1.line, 1);
+}
+
+#[test]
+fn the_project_rules_are_the_default_of_repos_with_nothing_to_learn() {
+    let e = Env::new();
+    // Move v0.2.0 below its bump commit (onto "feat: first feature"): no
+    // release template between the tags any more.
+    git(&e.repo, &["tag", "-d", "v0.2.0"]);
+    git(&e.repo, &["tag", "-a", "v0.2.0", "-m", "v0.2.0", "HEAD~3"]);
+    std::fs::write(
+        e.repo.parent().unwrap().join("archipel.toml"),
+        r#"version = 1
+name = "ws"
+
+[[repo]]
+path = "app"
+
+[settings]
+release_commit_message = "chore: {version}"
+
+[[settings.release_bump]]
+file = "Cargo.toml"
+pattern = 'version = "{version}"'
+"#,
+    )
+    .unwrap();
+    e.open();
+    let app = e.app();
+
+    let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
+    assert_eq!(c.learned_from, None);
+    assert_eq!(
+        c.rules,
+        [BumpRule {
+            file: "Cargo.toml".to_owned(),
+            kind: BumpKind::Line,
+            pattern: "version = \"{version}\"".to_owned(),
+            anchors: Vec::new(),
+        }]
+    );
+    assert_eq!(c.commit_message, "chore: {version}");
+}
+
+#[test]
+fn a_repo_template_wins_over_the_project_rules() {
+    let e = Env::new();
+    std::fs::write(
+        e.repo.parent().unwrap().join("archipel.toml"),
+        r#"version = 1
+name = "ws"
+
+[[repo]]
+path = "app"
+
+[settings]
+release_commit_message = "chore: {version}"
+
+[[settings.release_bump]]
+file = "version.txt"
+pattern = "{version}"
+"#,
+    )
+    .unwrap();
+    e.open();
+    let app = e.app();
+
+    let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
+    assert!(c.learned_from.is_some(), "learned from its own bump commit");
+    assert_eq!(c.rules[0].file, "Cargo.toml");
+    assert_eq!(c.commit_message, "Bump version to {version}");
 }

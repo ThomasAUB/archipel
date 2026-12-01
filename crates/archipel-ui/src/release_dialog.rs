@@ -13,7 +13,6 @@ use archipel_app::{
     App as Core, ReleaseCandidate, ReleaseOutcome, ReleasePlan, ReleasePreview, release_summary,
 };
 use archipel_model::RepoId;
-use archipel_model::release::BumpRule;
 use archipel_ops::PushState;
 use archipel_theme::ColorToken as T;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -304,8 +303,6 @@ impl ReleaseDialog {
             return;
         };
         let mut plans = Vec::new();
-        let mut learned: Vec<BumpRule> = Vec::new();
-        let mut message = None;
         for row in rows.iter().filter(|r| r.checked) {
             if let Some(why) = row.problem(cx) {
                 self.error = Some(format!("{}: {why}", row.candidate.name));
@@ -315,14 +312,6 @@ impl ReleaseDialog {
             let (Some(version), Some(Ok(preview))) = (row.parsed(cx), row.preview.clone()) else {
                 continue;
             };
-            if row.candidate.learned_from.is_some() {
-                for rule in &row.candidate.rules {
-                    if !learned.contains(rule) {
-                        learned.push(rule.clone());
-                    }
-                }
-                message.get_or_insert_with(|| row.candidate.commit_message.clone());
-            }
             let push = self.push && row.candidate.has_upstream;
             plans.push(ReleasePlan {
                 repo: row.candidate.repo,
@@ -332,6 +321,12 @@ impl ReleaseDialog {
                 forge: (push && self.forge)
                     .then(|| row.candidate.forge.clone().ok())
                     .flatten(),
+                learned: row.candidate.learned_from.is_some().then(|| {
+                    (
+                        row.candidate.rules.clone(),
+                        row.candidate.commit_message.clone(),
+                    )
+                }),
             });
         }
         if plans.is_empty() {
@@ -339,7 +334,6 @@ impl ReleaseDialog {
             cx.notify();
             return;
         }
-        let learned = message.map(|m| (learned, m));
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -348,7 +342,7 @@ impl ReleaseDialog {
             .core
             .scheduler()
             .runtime()
-            .spawn(async move { core.release(plans, learned).await });
+            .spawn(async move { core.release(plans).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = handle.await;
             let _ = this.update(cx, |d, cx| {
@@ -602,7 +596,7 @@ impl ReleaseDialog {
         }
         if let Some(from) = &c.learned_from {
             out = out.child(div().text_color(muted).child(format!(
-                "Rules learned from {from}, saved to the project on release"
+                "Rules learned from {from}, saved to this repo on release"
             )));
         }
         out = out.children(Self::render_unmatched(c, cx));
@@ -645,7 +639,7 @@ impl ReleaseDialog {
             );
         }
         out = out.child(div().text_color(muted).child(
-            "Add a rule for them in archipel.toml ([[settings.release_bump]]) to bump them too",
+            "Add a rule for them under this repo in archipel.toml ([[repo.release_bump]]) to bump them too",
         ));
         Some(out)
     }

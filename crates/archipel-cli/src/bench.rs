@@ -159,15 +159,7 @@ fn project_file(home: &Path, name: &str) -> PathBuf {
 fn project(name: &str, repos: &[RepoPath]) -> ProjectDef {
     ProjectDef {
         name: name.into(),
-        repos: repos
-            .iter()
-            .map(|p| RepoEntry {
-                path: p.clone(),
-                alias: None,
-                category: None,
-                copy_to_worktrees: Vec::new(),
-            })
-            .collect(),
+        repos: repos.iter().map(|p| RepoEntry::new(p.clone())).collect(),
         settings: ProjectSettings::default(),
     }
 }

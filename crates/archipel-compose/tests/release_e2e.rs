@@ -117,6 +117,7 @@ fn plan_all(app: &archipel_app::App, rt: &tokio::runtime::Handle) -> Vec<Release
                 preview,
                 push: true,
                 forge: Some(forge_repo),
+                learned: None,
             }
         })
         .collect()
@@ -163,7 +164,7 @@ fn releases_two_repos_reports_failures_and_retries_them() {
         },
     );
     set_push_url(&lib_repo, &home.path().join("missing.git"));
-    let outcomes = rt.block_on(app.release(plans, None)).unwrap();
+    let outcomes = rt.block_on(app.release(plans)).unwrap();
     let app_out = by_name(&outcomes, "app");
     let lib_out = by_name(&outcomes, "lib");
     assert_eq!(app_out.tag, "v1.1.0");

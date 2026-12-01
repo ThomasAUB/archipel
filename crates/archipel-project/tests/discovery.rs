@@ -277,12 +277,8 @@ fn presence_of_repositories() {
         RepoPresence::PathNotFound
     );
 
-    let entry = |name: &str| archipel_model::project::RepoEntry {
-        path: RepoPath::new(root.join(name)),
-        alias: None,
-        category: None,
-        copy_to_worktrees: Vec::new(),
-    };
+    let entry =
+        |name: &str| archipel_model::project::RepoEntry::new(RepoPath::new(root.join(name)));
     let project = ProjectDef {
         name: "p".to_owned(),
         repos: vec![entry("real"), entry("gone"), entry("plain")],

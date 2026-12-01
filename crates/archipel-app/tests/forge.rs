@@ -139,15 +139,7 @@ fn env_with(settings: Settings) -> Env {
     );
     let def = ProjectDef {
         name: "Product".into(),
-        repos: repos
-            .iter()
-            .map(|p| RepoEntry {
-                path: p.clone(),
-                alias: None,
-                category: None,
-                copy_to_worktrees: Vec::new(),
-            })
-            .collect(),
+        repos: repos.iter().map(|p| RepoEntry::new(p.clone())).collect(),
         settings: archipel_model::project::ProjectSettings::default(),
     };
     app.create_project(ProjectLocation::SharedFile(P_FILE.into()), &def)

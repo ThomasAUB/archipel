@@ -20,10 +20,8 @@ fn source() -> FileProjectSource {
 
 fn entry(path: PathBuf, alias: Option<&str>) -> RepoEntry {
     RepoEntry {
-        path: RepoPath::new(path),
         alias: alias.map(str::to_owned),
-        category: None,
-        copy_to_worktrees: Vec::new(),
+        ..RepoEntry::new(RepoPath::new(path))
     }
 }
 
@@ -31,7 +29,16 @@ fn sample(root: &Path) -> ProjectDef {
     ProjectDef {
         name: "My product".to_owned(),
         repos: vec![
-            entry(root.join("proj").join("app"), None),
+            RepoEntry {
+                release_commit_message: Some("release {version}".to_owned()),
+                release_bump: vec![BumpRule {
+                    file: "version.txt".to_owned(),
+                    kind: BumpKind::Line,
+                    pattern: "{version}".to_owned(),
+                    anchors: Vec::new(),
+                }],
+                ..entry(root.join("proj").join("app"), None)
+            },
             RepoEntry {
                 category: Some("libs".to_owned()),
                 copy_to_worktrees: vec![".env".to_owned(), "config/local.toml".to_owned()],
@@ -378,6 +385,76 @@ pattern = "dropped: no file"
                 anchors: Vec::new(),
             },
         ]
+    );
+}
+
+#[test]
+fn reads_repo_release_settings_written_by_hand() {
+    let (_dir, result) = load_text(
+        r#"
+version = 1
+name = "p"
+
+[[repo]]
+path = "app"
+release_commit_message = "  release {version} "
+
+[[repo.release_bump]]
+file = 'src\version.h '
+pattern = '#define VERSION "{version}"'
+
+[[repo.release_bump]]
+file = "VERSION"
+pattern = "   "
+
+[[repo]]
+path = "lib"
+release_commit_message = " "
+
+[settings]
+release_commit_message = "bump to {version}"
+
+[[settings.release_bump]]
+file = "version.txt"
+pattern = "{version}"
+"#,
+    );
+    let def = result.unwrap();
+    let (app, lib) = (&def.repos[0], &def.repos[1]);
+    assert_eq!(
+        app.release_commit_message.as_deref(),
+        Some("release {version}")
+    );
+    assert_eq!(
+        app.release_bump,
+        [BumpRule {
+            file: "src/version.h".to_owned(),
+            kind: BumpKind::Line,
+            pattern: "#define VERSION \"{version}\"".to_owned(),
+            anchors: Vec::new(),
+        }]
+    );
+    assert_eq!(lib.release_commit_message, None);
+    assert!(lib.release_bump.is_empty());
+    assert_eq!(
+        def.settings.release_bump.len(),
+        1,
+        "the project default stays"
+    );
+}
+
+#[test]
+fn saves_repo_rules_under_their_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, location) = shared(dir.path());
+    source().save(&location, &sample(dir.path())).unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    let repo_rule = text.find("[[repo.release_bump]]").expect(&text);
+    let second_repo = text.match_indices("[[repo]]").nth(1).expect(&text).0;
+    assert!(repo_rule < second_repo, "{text}");
+    assert!(
+        text.contains(r#"release_commit_message = "release {version}""#),
+        "{text}"
     );
 }
 

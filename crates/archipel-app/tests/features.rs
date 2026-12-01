@@ -43,16 +43,7 @@ fn env(extra: &[&str]) -> Env {
     let e = env_with(extra, Arc::new(FakeProjectSource::default()));
     let def = ProjectDef {
         name: "My product".into(),
-        repos: e
-            .repos
-            .iter()
-            .map(|p| RepoEntry {
-                path: p.clone(),
-                alias: None,
-                category: None,
-                copy_to_worktrees: Vec::new(),
-            })
-            .collect(),
+        repos: e.repos.iter().map(|p| RepoEntry::new(p.clone())).collect(),
         settings: archipel_model::project::ProjectSettings::default(),
     };
     e.app

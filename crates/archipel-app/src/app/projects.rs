@@ -137,15 +137,7 @@ impl App {
                 dir.file_name()
                     .map_or_else(|| "Project".into(), |n| n.to_string_lossy().into_owned()),
                 &file_project_id(&file),
-                repos
-                    .into_iter()
-                    .map(|r| RepoEntry {
-                        path: r.path,
-                        alias: None,
-                        category: None,
-                        copy_to_worktrees: Vec::new(),
-                    })
-                    .collect(),
+                repos.into_iter().map(|r| RepoEntry::new(r.path)).collect(),
             );
             self.create_project(ProjectLocation::SharedFile(file), &def)?
         };

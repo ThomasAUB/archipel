@@ -105,10 +105,8 @@ fn env() -> Env {
         repos: repos
             .iter()
             .map(|p| RepoEntry {
-                path: p.clone(),
-                alias: None,
-                category: None,
                 copy_to_worktrees: vec![".env".into()],
+                ..RepoEntry::new(p.clone())
             })
             .collect(),
         settings: archipel_model::project::ProjectSettings::default(),

@@ -4,23 +4,25 @@
 //! the bump commit, annotated tag and push of every repo as one undoable
 //! batch, then the forge release of each repo that was pushed.
 //!
-//! The project's bump rules are used when it has some; otherwise each repo
-//! learns them from its last bump commit (the release template), and the
-//! rules learned are saved to the project once a release used them.
+//! Each repo uses its own bump rules (`[[repo.release_bump]]`) when it has
+//! some; otherwise it learns them from its last bump commit (the release
+//! template), and the rules learned are saved to its entry once a release
+//! used them; with no template either, the project's rules
+//! (`[[settings.release_bump]]`) are the default.
 
 use std::collections::HashMap;
 
 use archipel_model::diff::FileDiff;
 use archipel_model::forge::{CiState, ForgeKind, ForgeRepo, ReleaseDraft, ReleaseRef};
 use archipel_model::ports::DiffReader;
-use archipel_model::project::{ConventionalCommits, ProjectSettings};
+use archipel_model::project::{ConventionalCommits, ProjectSettings, RepoEntry};
 use archipel_model::release::BumpRule;
 use archipel_model::{CancelToken, Oid, RepoId, RepoPath, RepoSummary, Timestamp};
 use archipel_ops::batch::BatchTarget;
 use archipel_ops::{GitPorts, OpClass, OpError, OpHandle, OpSpec, PushState, Released};
 
 use super::forge_flow::{forge_repo, upstream_remote};
-use super::{App, AppError, AppEvent, lock};
+use super::{App, AppError, AppEvent, Session, lock};
 use crate::forge::BranchCi;
 use crate::message::{conventional_types, follows_convention};
 use crate::release::bump::{
@@ -68,7 +70,7 @@ pub struct ReleaseCandidate {
     /// The bump rules applied.
     pub rules: Vec<BumpRule>,
     /// Set when `rules` were learned now from this commit (short id and
-    /// summary), the project having none.
+    /// summary), the repo having none of its own.
     pub learned_from: Option<String>,
     /// The changes of that commit no rule covers, for the user to decide.
     pub unmatched: Vec<Unmatched>,
@@ -117,7 +119,7 @@ pub struct TemplateLearned {
     pub old: Version,
     /// The version it released.
     pub new: Version,
-    /// The rules saved to the project.
+    /// The rules saved to the repo.
     pub rules: Vec<BumpRule>,
     /// Its changes no rule covers.
     pub unmatched: Vec<Unmatched>,
@@ -136,6 +138,10 @@ pub struct ReleasePlan {
     pub push: bool,
     /// Create the forge release here, once pushed.
     pub forge: Option<ForgeRepo>,
+    /// The bump rules and commit message learned from the repo's release
+    /// template ([`ReleaseCandidate::learned_from`]), saved to its entry
+    /// once released.
+    pub learned: Option<(Vec<BumpRule>, String)>,
 }
 
 /// How releasing one repo went.
@@ -221,6 +227,24 @@ struct Target {
     name: String,
     forge: Result<ForgeRepo, String>,
     ci: BranchCi,
+    /// The repo's own bump rules and commit message.
+    own: OwnRelease,
+}
+
+/// What a repo's entry sets for its releases.
+#[derive(Clone, Default)]
+struct OwnRelease {
+    rules: Vec<BumpRule>,
+    message: Option<String>,
+}
+
+/// The entry of the open project holding `repo`'s release settings: its
+/// own, or its main worktree's for a linked worktree (they share files).
+fn release_entry(s: &mut Session, repo: RepoId) -> Option<&mut RepoEntry> {
+    let row = s.rows.iter().find(|r| r.id == repo)?;
+    let owner = row.parent().unwrap_or(repo);
+    let path = s.rows.iter().find(|r| r.id == owner)?.path.clone();
+    s.def.repos.iter_mut().find(|e| e.path == path)
 }
 
 /// Most copies of the old version reported per repo.
@@ -338,6 +362,7 @@ fn read_candidate(
         name,
         forge,
         ci,
+        own,
     } = target;
     let summary = git.status.summary(path)?;
     let tags: Vec<(String, Oid)> = git
@@ -389,20 +414,23 @@ fn read_candidate(
         },
     };
     let suggested = suggest_version(latest.as_ref().map(|(_, v)| v), &commits, conventional);
+    // The repo's rules, else the ones its release template teaches, else
+    // the project's.
     let learned = match &latest {
-        Some(latest) if settings.release_bump.is_empty() => {
+        Some(latest) if own.rules.is_empty() => {
             learn(git, diffs, path, &tags, &format, latest, cancel)?
         }
         _ => None,
     };
     let (rules, learned_from, learned_message, unmatched) = match learned {
-        Some(l) => (l.rules, Some(l.from), l.message, l.unmatched),
-        None => (settings.release_bump.clone(), None, None, Vec::new()),
+        Some(l) if !l.rules.is_empty() => (l.rules, Some(l.from), l.message, l.unmatched),
+        _ if !own.rules.is_empty() => (own.rules, None, None, Vec::new()),
+        _ => (settings.release_bump.clone(), None, None, Vec::new()),
     };
-    let commit_message = settings
-        .release_commit_message
-        .clone()
+    let commit_message = own
+        .message
         .or(learned_message)
+        .or_else(|| settings.release_commit_message.clone())
         .unwrap_or_else(|| crate::release::DEFAULT_COMMIT_MESSAGE.to_owned());
     Ok(ReleaseCandidate {
         repo,
@@ -446,6 +474,20 @@ impl App {
             return Err(AppError::InvalidInput("no repository to release".into()));
         }
         let settings = self.project_settings();
+        let mut owns: HashMap<RepoId, OwnRelease> = HashMap::new();
+        if let Some(s) = lock(&self.session).as_mut() {
+            for row in &rows {
+                if let Some(e) = release_entry(s, row.id) {
+                    owns.insert(
+                        row.id,
+                        OwnRelease {
+                            rules: e.release_bump.clone(),
+                            message: e.release_commit_message.clone(),
+                        },
+                    );
+                }
+            }
+        }
         let mut jobs = Vec::new();
         for row in rows {
             let git = self.services.git.clone();
@@ -456,6 +498,7 @@ impl App {
             let preferred = upstream_remote(&row);
             let (repo, name, path) = (row.id, row.name.clone(), row.path.clone());
             let ci = row.ci.clone();
+            let own = owns.remove(&repo).unwrap_or_default();
             let spec = OpSpec::new(
                 Some(repo),
                 OpClass::Read,
@@ -473,6 +516,7 @@ impl App {
                         name,
                         forge,
                         ci,
+                        own,
                     },
                     &path,
                     ctx.cancel(),
@@ -562,7 +606,7 @@ impl App {
     /// Uses `commit` of `repo` as the release template: learns the bump
     /// rules from the release it made (the version its diff takes from old
     /// to new) and saves them, with its message as the bump commit
-    /// message, to the project, replacing the rules it had.
+    /// message, to the repo's entry, replacing the rules it had.
     pub async fn use_release_template(
         &self,
         repo: RepoId,
@@ -603,10 +647,12 @@ impl App {
         let rules = learned.rules.clone();
         let pattern = message_template(&summary, &new);
         self.edit_definition(|s| {
-            s.def.settings.release_bump = rules;
-            s.def.settings.release_commit_message = Some(pattern);
+            let entry = release_entry(s, repo)?;
+            entry.release_bump = rules;
+            entry.release_commit_message = Some(pattern);
             Some(())
-        })?;
+        })?
+        .ok_or_else(|| AppError::NotFound(format!("{} in the project file", path.name())))?;
         let from = format!("{} {summary}", commit.short(7));
         self.emit(AppEvent::Notice(format!(
             "Release template: {} rules learned from {from}",
@@ -622,14 +668,10 @@ impl App {
     }
 
     /// Releases every repo of `plans` as one batch (undoable while local),
-    /// then creates the forge release of each repo pushed. `learned`: the
-    /// bump rules (and commit message) learned from a template, saved to
-    /// the project when it has none yet.
-    pub async fn release(
-        &self,
-        plans: Vec<ReleasePlan>,
-        learned: Option<(Vec<BumpRule>, String)>,
-    ) -> Result<Vec<ReleaseOutcome>, AppError> {
+    /// then creates the forge release of each repo pushed. The bump rules
+    /// a repo learned from its template ([`ReleasePlan::learned`]) are
+    /// saved to its entry once it is released, when it has none yet.
+    pub async fn release(&self, plans: Vec<ReleasePlan>) -> Result<Vec<ReleaseOutcome>, AppError> {
         if plans.is_empty() {
             return Err(AppError::InvalidInput("no repository to release".into()));
         }
@@ -696,10 +738,12 @@ impl App {
             outcomes[i].forge = Some(handle.wait().await.map_err(|e| e.to_string()));
         }
 
-        if let Some(learned) = learned
-            && outcomes.iter().any(|o| o.result.is_ok())
-        {
-            self.save_learned_rules(learned)?;
+        for (plan, outcome) in plans.iter().zip(&outcomes) {
+            if let Some(learned) = &plan.learned
+                && outcome.result.is_ok()
+            {
+                self.save_learned_rules(plan.repo, learned.clone())?;
+            }
         }
         for o in &outcomes {
             self.refresh_repo(o.repo);
@@ -773,19 +817,21 @@ impl App {
         })
     }
 
-    /// Saves the bump `rules` and commit `message` learned from a release
-    /// template, unless the project has rules by now.
+    /// Saves the bump `rules` and commit `message` `repo` learned from its
+    /// release template to its entry, unless it has rules by now.
     fn save_learned_rules(
         &self,
+        repo: RepoId,
         (rules, message): (Vec<BumpRule>, String),
     ) -> Result<(), AppError> {
         self.edit_definition(|s| {
-            if !s.def.settings.release_bump.is_empty() {
+            let entry = release_entry(s, repo)?;
+            if !entry.release_bump.is_empty() {
                 return None;
             }
-            s.def.settings.release_bump = rules;
-            if s.def.settings.release_commit_message.is_none() {
-                s.def.settings.release_commit_message = Some(message);
+            entry.release_bump = rules;
+            if entry.release_commit_message.is_none() {
+                entry.release_commit_message = Some(message);
             }
             Some(())
         })?;
