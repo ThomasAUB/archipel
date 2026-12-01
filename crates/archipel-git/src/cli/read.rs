@@ -305,22 +305,39 @@ impl RemoteReader for GitCli {
             Cmd::new(
                 repo.as_path(),
                 CmdKind::Read,
-                &["config", "--get-regexp", r"^remote\..*\.url$"],
+                &["config", "--get-regexp", r"^remote\..*\.(push)?url$"],
             )
             .ok_codes(&[0, 1]),
         )?;
-        Ok(out
-            .stdout_text()
-            .lines()
-            .filter_map(|l| {
-                let (key, url) = l.split_once(' ')?;
-                let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
-                Some(RemoteInfo {
+        let mut remotes: Vec<RemoteInfo> = Vec::new();
+        let mut push_urls: Vec<(String, String)> = Vec::new();
+        for l in out.stdout_text().lines() {
+            let Some((key, url)) = l.split_once(' ') else {
+                continue;
+            };
+            let Some(key) = key.strip_prefix("remote.") else {
+                continue;
+            };
+            if let Some(name) = key.strip_suffix(".pushurl") {
+                push_urls.push((name.to_owned(), url.to_owned()));
+            } else if let Some(name) = key.strip_suffix(".url") {
+                remotes.push(RemoteInfo {
                     name: name.to_owned(),
                     url: url.to_owned(),
-                })
-            })
-            .collect())
+                    push_url: None,
+                });
+            }
+        }
+        // The first push URL of a remote is the one pushes use.
+        for (name, url) in push_urls {
+            if let Some(r) = remotes
+                .iter_mut()
+                .find(|r| r.name == name && r.push_url.is_none())
+            {
+                r.push_url = Some(url);
+            }
+        }
+        Ok(remotes)
     }
 }
 

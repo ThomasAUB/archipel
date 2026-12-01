@@ -23,9 +23,10 @@ use crate::ports::{
     DiffReader, DiffSide, FileHistoryReader, HistoryReader, HistoryRewriter, IndexWriter,
     InvalidationSink, JournalStore, LocalFilesCopier, MergeForecaster, MergeToolInfo,
     MergeToolLauncher, ProjectRegistry, ProjectSource, RefReader, RefWriter, RemoteInfo, RemoteOps,
-    RemoteReader, RemoteWriter, RepoCreator, RepoDiscovery, StashReader, StashWriter, StatsStore,
-    StatusReader, SubmoduleReader, SubmoduleWriter, SummaryStore, TagWriter, TreeReader,
-    UiStateStore, WatchHandle, WorktreeFiles, WorktreeReader, WorktreeSnapshots, WorktreeWriter,
+    RemoteReader, RemoteUrlScope, RemoteWriter, RepoCreator, RepoDiscovery, StashReader,
+    StashWriter, StatsStore, StatusReader, SubmoduleReader, SubmoduleWriter, SummaryStore,
+    TagWriter, TreeReader, UiStateStore, WatchHandle, WorktreeFiles, WorktreeReader,
+    WorktreeSnapshots, WorktreeWriter,
 };
 use crate::project::{DiscoveredRepo, ProjectDef, ProjectLocation, RegistryEntry, ScanOptions};
 use crate::refs::{BranchInfo, RefTip, StashEntry, TagInfo};
@@ -322,18 +323,34 @@ impl RemoteWriter for FakeGit {
         repo: &RepoPath,
         name: &str,
         url: &str,
-    ) -> Result<Option<String>, GitError> {
-        self.record("set_remote_url", repo, format!("{name}->{url}"))?;
+        scope: RemoteUrlScope,
+    ) -> Result<(), GitError> {
+        let detail = match scope {
+            RemoteUrlScope::Both => format!("{name}->{url}"),
+            _ => format!("{name}->{url} ({scope:?})"),
+        };
+        self.record("set_remote_url", repo, detail)?;
         self.with_repo(repo, |r| {
             match r.remotes.iter_mut().find(|x| x.name == name) {
-                Some(remote) => url.clone_into(&mut remote.url),
+                Some(remote) => {
+                    let push = match scope {
+                        RemoteUrlScope::Both => None,
+                        RemoteUrlScope::Fetch => Some(remote.effective_push_url().to_owned()),
+                        RemoteUrlScope::Push => Some(url.to_owned()),
+                    };
+                    if scope != RemoteUrlScope::Push {
+                        url.clone_into(&mut remote.url);
+                    }
+                    remote.push_url = push.filter(|p| *p != remote.url);
+                }
                 None => r.remotes.push(RemoteInfo {
                     name: name.to_owned(),
                     url: url.to_owned(),
+                    push_url: None,
                 }),
             }
         });
-        Ok(None)
+        Ok(())
     }
 }
 

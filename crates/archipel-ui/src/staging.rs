@@ -1447,6 +1447,7 @@ mod tests {
         let remote = |name: &str| RemoteInfo {
             name: name.into(),
             url: format!("https://example.com/{name}.git"),
+            push_url: None,
         };
         assert_eq!(PushChoice::new("feat".into(), vec![remote("origin")]), None);
         assert_eq!(PushChoice::new("feat".into(), Vec::new()), None);

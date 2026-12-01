@@ -3,7 +3,7 @@
 //! acts on its repo, and every row of the repo follows.
 
 use archipel_model::RepoId;
-use archipel_model::ports::RemoteInfo;
+use archipel_model::ports::{RemoteInfo, RemoteUrlScope};
 use archipel_ops::{OpClass, OpError};
 
 use super::{App, AppError, AppEvent, lock};
@@ -21,14 +21,16 @@ impl App {
             .map_err(OpError::from)?)
     }
 
-    /// Points remote `remote` of the repo of row `repo` at `url` on the
-    /// repo's write queue, then reads the forge status of its rows again:
-    /// the forge, the pull request and CI come from the remote URL.
+    /// Points the `scope` URL(s) of remote `remote` of the repo of row
+    /// `repo` at `url` on the repo's write queue, then reads the forge
+    /// status of its rows again: the forge, the pull request and CI come
+    /// from the remote URL.
     pub(super) fn set_remote_url(
         &self,
         repo: RepoId,
         remote: String,
         url: &str,
+        scope: RemoteUrlScope,
     ) -> Result<(), AppError> {
         let url = url.trim().to_owned();
         let (main, path) = self.main_row(repo)?;
@@ -38,14 +40,12 @@ impl App {
             OpClass::Write,
             format!("Set {remote} URL"),
             move |a, p, _| {
-                let push_url = a.set_remote_url(p, &remote, &url)?;
+                a.set_remote_url(p, &remote, &url, scope)?;
                 if let Some(app) = me.upgrade() {
-                    app.emit(AppEvent::Notice(match push_url {
-                        Some(push) => format!(
-                            "{remote} now fetches from {url}; it still pushes to {push} \
-                             (remote.{remote}.pushurl)"
-                        ),
-                        None => format!("{remote} now points at {url}"),
+                    app.emit(AppEvent::Notice(match scope {
+                        RemoteUrlScope::Both => format!("{remote} now points at {url}"),
+                        RemoteUrlScope::Fetch => format!("{remote} now fetches from {url}"),
+                        RemoteUrlScope::Push => format!("{remote} now pushes to {url}"),
                     }));
                     app.reload_forge_of(main);
                 }

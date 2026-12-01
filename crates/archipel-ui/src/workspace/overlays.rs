@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use archipel_app::Command;
 use archipel_app::forge::pick_remote;
-use archipel_model::ports::{MergeToolInfo, RemoteInfo};
+use archipel_model::ports::{MergeToolInfo, RemoteInfo, RemoteUrlScope};
 use archipel_model::project::{ConventionalCommits, ProjectLocation};
 use archipel_model::settings::MergeToolChoice;
 use archipel_model::{ProjectId, RepoId};
@@ -53,12 +53,16 @@ pub(super) enum PaletteKind {
     PickRemote(RepoId, Vec<RemoteInfo>),
     /// The merge tool (the tools Git knows, installed first).
     MergeTool(Vec<MergeToolInfo>),
+    /// Which URL (fetch, push or both) of this remote of this repo changes.
+    RemoteUrlScope(RepoId, RemoteInfo),
     /// The new URL of a remote of this repo.
     RemoteUrl {
         repo: RepoId,
         remote: String,
-        /// Its URL now (empty: the remote does not exist yet).
-        current: String,
+        /// The remote now (`None`: it does not exist yet).
+        current: Option<RemoteInfo>,
+        /// Which of its URLs changes.
+        scope: RemoteUrlScope,
     },
     /// The URL of a submodule to add to this repo.
     SubmoduleUrl(RepoId),
@@ -360,7 +364,10 @@ impl Workspace {
                         accent: None,
                         id: r.name.clone(),
                         label: r.name.clone(),
-                        detail: r.url.clone(),
+                        detail: match &r.push_url {
+                            Some(push) => format!("{} · pushes to {push}", r.url),
+                            None => r.url.clone(),
+                        },
                     })
                     .collect();
                 return self.show_palette(
@@ -410,15 +417,54 @@ impl Workspace {
                     .collect();
                 return self.show_palette(kind, title, items, true, window, cx);
             }
-            PaletteKind::RemoteUrl {
-                remote, current, ..
-            } => {
-                let title = if current.is_empty() {
-                    format!("URL of the new remote “{remote}”")
-                } else {
-                    format!("New URL of “{remote}” (was {current})")
+            PaletteKind::RemoteUrlScope(_, r) => {
+                let push = r.effective_push_url();
+                let item = |id: &str, label: &str, detail: String| PaletteItem {
+                    accent: None,
+                    id: id.to_owned(),
+                    label: label.to_owned(),
+                    detail,
                 };
-                let current = current.clone();
+                let both = match &r.push_url {
+                    Some(push) => format!("one URL for both (now {} · pushes to {push})", r.url),
+                    None => format!("now {}", r.url),
+                };
+                let items = vec![
+                    item("both", "Fetch and push URL", both),
+                    item(
+                        "fetch",
+                        "Fetch URL only",
+                        format!("now {} · pushes keep going to {push}", r.url),
+                    ),
+                    item(
+                        "push",
+                        "Push URL only",
+                        format!("now {push} · fetches keep {}", r.url),
+                    ),
+                ];
+                let title = format!("Change which URL of “{}”?", r.name);
+                return self.show_palette(kind, title, items, false, window, cx);
+            }
+            PaletteKind::RemoteUrl {
+                remote,
+                current,
+                scope,
+                ..
+            } => {
+                let was = current.as_ref().map(|r| remote_url_of(r, *scope));
+                let title = match (was, scope) {
+                    (None, _) => format!("URL of the new remote “{remote}”"),
+                    (Some(was), RemoteUrlScope::Both) => {
+                        format!("New fetch and push URL of “{remote}” (was {was})")
+                    }
+                    (Some(was), RemoteUrlScope::Fetch) => {
+                        format!("New fetch URL of “{remote}” (was {was})")
+                    }
+                    (Some(was), RemoteUrlScope::Push) => {
+                        format!("New push URL of “{remote}” (was {was})")
+                    }
+                };
+                let current = was.unwrap_or_default().to_owned();
                 self.show_palette(kind, title, Vec::new(), true, window, cx);
                 if let Some((Overlay::Palette(palette), _)) = &self.overlay {
                     palette.update(cx, |p, cx| p.set_query(current, window, cx));
@@ -550,6 +596,7 @@ impl Workspace {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per palette
     fn on_palette(
         &mut self,
         kind: PaletteKind,
@@ -615,13 +662,22 @@ impl Workspace {
             }
             PaletteKind::PickRemote(repo, remotes) => {
                 if let Some(r) = remotes.into_iter().find(|r| r.name == value) {
-                    let kind = PaletteKind::RemoteUrl {
-                        repo,
-                        remote: r.name,
-                        current: r.url,
-                    };
-                    self.open_palette(kind, window, cx);
+                    self.open_palette(PaletteKind::RemoteUrlScope(repo, r), window, cx);
                 }
+            }
+            PaletteKind::RemoteUrlScope(repo, r) => {
+                let scope = match value.as_str() {
+                    "fetch" => RemoteUrlScope::Fetch,
+                    "push" => RemoteUrlScope::Push,
+                    _ => RemoteUrlScope::Both,
+                };
+                let kind = PaletteKind::RemoteUrl {
+                    repo,
+                    remote: r.name.clone(),
+                    current: Some(r),
+                    scope,
+                };
+                self.open_palette(kind, window, cx);
             }
             PaletteKind::MergeTool(_) => {
                 self.set_merge_tool(MergeToolChoice::from_setting(Some(&value)), cx);
@@ -646,10 +702,17 @@ impl Workspace {
                 repo,
                 remote,
                 current,
+                scope,
             } => {
                 let url = value.trim().to_owned();
-                if url != current {
-                    self.dispatch(Command::SetRemoteUrl { repo, remote, url }, cx);
+                if url_changes(current.as_ref(), &url, scope) {
+                    let command = Command::SetRemoteUrl {
+                        repo,
+                        remote,
+                        url,
+                        scope,
+                    };
+                    self.dispatch(command, cx);
                 }
             }
         }
@@ -706,10 +769,11 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Asks for the new URL of a remote of the repo of row `repo`: of the
-    /// remote of remote branch `branch` (`origin/main`) when given, else of
-    /// its only remote, of the one picked when it has several, or of a new
-    /// `origin` when it has none. The remotes are read off the UI thread.
+    /// Asks which URL (fetch, push or both) of a remote of the repo of row
+    /// `repo` changes, then the new URL: of the remote of remote branch
+    /// `branch` (`origin/main`) when given, else of its only remote, of the
+    /// one picked when it has several, or of a new `origin` when it has
+    /// none (its only URL). The remotes are read off the UI thread.
     pub(super) fn change_remote_url(
         &mut self,
         repo: RepoId,
@@ -737,25 +801,15 @@ impl Workspace {
                             .cloned()
                     });
                     let kind = match owner {
-                        Some(r) => PaletteKind::RemoteUrl {
-                            repo,
-                            remote: r.name,
-                            current: r.url,
-                        },
+                        Some(r) => PaletteKind::RemoteUrlScope(repo, r),
                         None => match remotes.len() {
                             0 => PaletteKind::RemoteUrl {
                                 repo,
                                 remote: "origin".into(),
-                                current: String::new(),
+                                current: None,
+                                scope: RemoteUrlScope::Both,
                             },
-                            1 => {
-                                let r = remotes.remove(0);
-                                PaletteKind::RemoteUrl {
-                                    repo,
-                                    remote: r.name,
-                                    current: r.url,
-                                }
-                            }
+                            1 => PaletteKind::RemoteUrlScope(repo, remotes.remove(0)),
                             _ => {
                                 // The usual one (origin) first.
                                 if let Some(first) =
@@ -887,4 +941,22 @@ impl Workspace {
         );
         self.show_overlay(Overlay::Stats(panel), sub, cx);
     }
+}
+
+/// The URL of `remote` a change of `scope` replaces: its push URL for a
+/// push-only change, else its fetch URL.
+fn remote_url_of(remote: &RemoteInfo, scope: RemoteUrlScope) -> &str {
+    match scope {
+        RemoteUrlScope::Push => remote.effective_push_url(),
+        RemoteUrlScope::Both | RemoteUrlScope::Fetch => &remote.url,
+    }
+}
+
+/// Whether setting the `scope` URL(s) of `remote` (`None`: a new one) to
+/// `url` changes anything: another URL, or for both, a separate push URL
+/// to drop.
+fn url_changes(remote: Option<&RemoteInfo>, url: &str, scope: RemoteUrlScope) -> bool {
+    remote.is_none_or(|r| {
+        url != remote_url_of(r, scope) || (scope == RemoteUrlScope::Both && r.push_url.is_some())
+    })
 }

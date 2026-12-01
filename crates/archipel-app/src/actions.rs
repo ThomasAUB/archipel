@@ -199,15 +199,18 @@ pub enum Command {
     ForgetWorktreeSet(String),
     /// Rename a Worktree Set.
     RenameWorktreeSet(String, String),
-    /// Point a remote of a repo at a new URL, adding the remote when
-    /// missing (the repo's shared configuration, for every worktree).
+    /// Point the fetch and/or push URL of a remote of a repo at a new
+    /// URL, adding the remote when missing (the repo's shared
+    /// configuration, for every worktree).
     SetRemoteUrl {
         /// The repo (or one of its worktrees).
         repo: RepoId,
         /// Remote name (`origin`).
         remote: String,
-        /// New fetch URL.
+        /// New URL.
         url: String,
+        /// Which URL it replaces: fetch, push, or both.
+        scope: archipel_model::ports::RemoteUrlScope,
     },
     /// UI-only commands (palettes, dialogs) the frontend handles itself.
     Ui(String),

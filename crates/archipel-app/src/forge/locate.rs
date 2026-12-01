@@ -87,6 +87,7 @@ mod tests {
         RemoteInfo {
             name: name.into(),
             url: url.into(),
+            push_url: None,
         }
     }
 

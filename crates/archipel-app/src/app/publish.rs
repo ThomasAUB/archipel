@@ -7,6 +7,7 @@ use std::path::Path;
 
 use archipel_model::RepoId;
 use archipel_model::forge::{ForgeAccount, Namespace, NewRemoteRepo, RemoteRepo};
+use archipel_model::ports::RemoteUrlScope;
 use archipel_model::requests::PushRequest;
 use archipel_model::{HeadState, RepoPath};
 use archipel_ops::{OpClass, OpError, RepoActions};
@@ -144,7 +145,7 @@ impl App {
                         (url, Some(created))
                     }
                 };
-                a.set_remote_url(p, PUBLISH_REMOTE, &url)?;
+                a.set_remote_url(p, PUBLISH_REMOTE, &url, RemoteUrlScope::Both)?;
                 let request = PushRequest {
                     remote: Some(PUBLISH_REMOTE.to_owned()),
                     refspec: Some(branch.clone()),

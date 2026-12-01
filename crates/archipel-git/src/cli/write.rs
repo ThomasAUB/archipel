@@ -4,8 +4,8 @@ use std::path::Path;
 
 use archipel_model::ports::{
     BranchWriter, CommitWriter, HistoryRewriter, IndexWriter, MergeToolInfo, MergeToolLauncher,
-    RefReader, RefWriter, RemoteOps, RemoteReader, RemoteWriter, RepoCreator, StashWriter,
-    TagWriter, WorktreeSnapshots,
+    RefReader, RefWriter, RemoteOps, RemoteReader, RemoteUrlScope, RemoteWriter, RepoCreator,
+    StashWriter, TagWriter, WorktreeSnapshots,
 };
 use archipel_model::requests::{
     CheckoutTarget, CommitMode, CommitRequest, DeleteMode, FetchRequest, ForceMode, MergeMode,
@@ -588,24 +588,46 @@ impl RemoteWriter for GitCli {
         repo: &RepoPath,
         name: &str,
         url: &str,
-    ) -> Result<Option<String>, GitError> {
-        let exists = self.remotes(repo)?.iter().any(|r| r.name == name);
-        let verb = if exists { "set-url" } else { "add" };
-        self.write(repo, &["remote", verb, "--end-of-options", name, url])?;
-        let out = self.runner.run(
-            Cmd::new(
-                repo.as_path(),
-                CmdKind::Read,
-                &["config", "--get-all", &format!("remote.{name}.pushurl")],
-            )
-            .ok_codes(&[0, 1]),
-        )?;
-        Ok(out
-            .stdout_text()
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(str::to_owned))
+        scope: RemoteUrlScope,
+    ) -> Result<(), GitError> {
+        let remotes = self.remotes(repo)?;
+        let Some(current) = remotes.iter().find(|r| r.name == name) else {
+            self.write(repo, &["remote", "add", "--end-of-options", name, url])?;
+            return Ok(());
+        };
+        let (fetch, push) = match scope {
+            RemoteUrlScope::Both => (url, None),
+            RemoteUrlScope::Fetch => (url, Some(current.effective_push_url())),
+            RemoteUrlScope::Push => (current.url.as_str(), Some(url)),
+        };
+        // A push URL equal to the fetch URL is no separate push URL.
+        let push = push.filter(|p| *p != fetch);
+        if fetch != current.url {
+            self.write(
+                repo,
+                &["remote", "set-url", "--end-of-options", name, fetch],
+            )?;
+        }
+        if push != current.push_url.as_deref() {
+            let key = format!("remote.{name}.pushurl");
+            match push {
+                Some(p) => {
+                    self.write(repo, &["config", "--replace-all", &key, p])?;
+                }
+                // Exit code 5: there was none.
+                None => {
+                    self.runner.run(
+                        Cmd::new(
+                            repo.as_path(),
+                            CmdKind::Write,
+                            &["config", "--unset-all", &key],
+                        )
+                        .ok_codes(&[0, 5]),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
