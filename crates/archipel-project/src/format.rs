@@ -25,9 +25,26 @@
 //! conventional_commits = "auto"  # commit helper: "auto", "on" or "off"
 //! conventional_types = ["feat", "fix", "deps"]  # default: the usual ones
 //!
+//! release_tag_format = "v{version}"   # default: detected from past tags
+//! release_notes_template = "{notes}\n\nThanks to all contributors."
+//! release_draft = false               # forge releases as drafts
+//! release_commit_message = "Bump version to {version}"
+//!
 //! [[settings.template]]
 //! name = "fix"
 //! body = "{ticket} fix: "
+//!
+//! # Version bump rules learned from a release template (issue #142).
+//! [[settings.release_bump]]
+//! file = "Cargo.lock"
+//! pattern = 'version = "{version}"'
+//! anchors = ['name = "archipel-*"']   # the line above; default: anywhere
+//!
+//! [[settings.release_bump]]
+//! file = "CHANGELOG.md"
+//! kind = "block"                      # inserted after the anchor
+//! pattern = "## {version} - {date}\n\n{notes}\n"
+//! anchors = ["# Changelog"]
 //! ```
 //!
 //! Repository paths are stored relative to the file's folder with `/`
@@ -43,6 +60,7 @@ use archipel_model::ids::RepoPath;
 use archipel_model::project::{
     ConventionalCommits, MessageTemplateDef, ProjectDef, ProjectSettings, RepoEntry,
 };
+use archipel_model::release::{BumpKind, BumpRule};
 use serde::{Deserialize, Serialize};
 
 use crate::paths;
@@ -93,8 +111,18 @@ struct SettingsV1 {
     conventional_commits: ConventionalCommits,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     conventional_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_tag_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_notes_template: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    release_draft: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_commit_message: Option<String>,
     #[serde(default, rename = "template", skip_serializing_if = "Vec::is_empty")]
     templates: Vec<TemplateV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    release_bump: Vec<BumpRuleV1>,
 }
 
 impl SettingsV1 {
@@ -107,6 +135,26 @@ impl SettingsV1 {
 struct TemplateV1 {
     name: String,
     body: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BumpRuleV1 {
+    file: String,
+    #[serde(default, skip_serializing_if = "is_line")]
+    kind: BumpKind,
+    pattern: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    anchors: Vec<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // signature imposed by serde
+fn is_line(value: &BumpKind) -> bool {
+    *value == BumpKind::Line
+}
+
+/// A setting holding text: trimmed, `None` when empty.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // signature imposed by serde
@@ -251,6 +299,27 @@ impl From<SettingsV1> for ProjectSettings {
                 .map(|t| t.trim().to_owned())
                 .filter(|t| !t.is_empty())
                 .collect(),
+            release_tag_format: non_empty(raw.release_tag_format),
+            release_notes_template: non_empty(raw.release_notes_template),
+            release_draft: raw.release_draft,
+            release_commit_message: non_empty(raw.release_commit_message),
+            // A pattern keeps its spaces: it is matched against whole lines.
+            release_bump: raw
+                .release_bump
+                .into_iter()
+                .map(|r| BumpRule {
+                    file: r.file.trim().replace('\\', "/"),
+                    kind: r.kind,
+                    pattern: r.pattern,
+                    anchors: r
+                        .anchors
+                        .into_iter()
+                        .map(|a| a.trim().to_owned())
+                        .filter(|a| !a.is_empty())
+                        .collect(),
+                })
+                .filter(|r| !r.file.is_empty() && !r.pattern.trim().is_empty())
+                .collect(),
         }
     }
 }
@@ -272,6 +341,20 @@ impl From<&ProjectSettings> for SettingsV1 {
                 .map(|t| TemplateV1 {
                     name: t.name.clone(),
                     body: t.body.clone(),
+                })
+                .collect(),
+            release_tag_format: settings.release_tag_format.clone(),
+            release_notes_template: settings.release_notes_template.clone(),
+            release_draft: settings.release_draft,
+            release_commit_message: settings.release_commit_message.clone(),
+            release_bump: settings
+                .release_bump
+                .iter()
+                .map(|r| BumpRuleV1 {
+                    file: r.file.clone(),
+                    kind: r.kind,
+                    pattern: r.pattern.clone(),
+                    anchors: r.anchors.clone(),
                 })
                 .collect(),
         }

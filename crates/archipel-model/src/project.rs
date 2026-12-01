@@ -57,6 +57,20 @@ pub struct ProjectSettings {
     pub conventional_commits: ConventionalCommits,
     /// The Conventional Commits types offered (empty: the default list).
     pub conventional_types: Vec<String>,
+    /// The tag of a release, `{version}` standing for the version
+    /// (`v{version}`); detected from the repo's past tags when `None`.
+    pub release_tag_format: Option<String>,
+    /// Text around the generated release notes, `{notes}` standing for
+    /// them (`"Header\n\n{notes}\n\nFooter"`); without `{notes}`, a header.
+    pub release_notes_template: Option<String>,
+    /// Create forge releases as drafts by default.
+    pub release_draft: bool,
+    /// The message of the version bump commit (`Bump version to {version}`),
+    /// learned from the release template.
+    pub release_commit_message: Option<String>,
+    /// The version bump rules learned from the release template, editable
+    /// by hand (`[[settings.release_bump]]`).
+    pub release_bump: Vec<crate::release::BumpRule>,
 }
 
 /// When the Conventional Commits helper shows (`conventional_commits`).

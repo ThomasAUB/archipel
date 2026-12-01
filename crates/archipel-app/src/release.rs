@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::LazyLock;
 
+use archipel_model::project::ProjectSettings;
 use regex::Regex;
 
 use crate::message::{follows_convention, is_generated, parse_header};
@@ -494,6 +495,49 @@ pub fn release_notes<S: AsRef<str>>(messages: &[S], options: &NotesOptions) -> S
     let mut notes = blocks.join("\n\n");
     notes.push('\n');
     notes
+}
+
+/// The placeholder of the notes in `release_notes_template`.
+pub const NOTES_PLACEHOLDER: &str = "{notes}";
+
+/// The bump commit message when the project has none learned.
+pub const DEFAULT_COMMIT_MESSAGE: &str = "Bump version to {version}";
+
+/// The tag format of a repo: the project's `release_tag_format`, else the
+/// one its past `tags` follow ([`detect_tag_format`]).
+#[must_use]
+pub fn tag_format<S: AsRef<str>>(settings: &ProjectSettings, tags: &[S]) -> String {
+    settings
+        .release_tag_format
+        .clone()
+        .unwrap_or_else(|| detect_tag_format(tags))
+}
+
+/// The header and footer of the project's `release_notes_template`: the
+/// text before and after `{notes}` (all of it is a header without one).
+#[must_use]
+pub fn notes_frame(settings: &ProjectSettings) -> (Option<&str>, Option<&str>) {
+    let Some(template) = settings.release_notes_template.as_deref() else {
+        return (None, None);
+    };
+    let (header, footer) = template
+        .split_once(NOTES_PLACEHOLDER)
+        .unwrap_or((template, ""));
+    let text = |s: &str| !s.trim().is_empty();
+    (
+        text(header).then_some(header),
+        text(footer).then_some(footer),
+    )
+}
+
+/// The message of the bump commit releasing `version`.
+#[must_use]
+pub fn commit_message(settings: &ProjectSettings, version: &Version) -> String {
+    settings
+        .release_commit_message
+        .as_deref()
+        .unwrap_or(DEFAULT_COMMIT_MESSAGE)
+        .replace(VERSION_PLACEHOLDER, &version.to_string())
 }
 
 #[cfg(test)]

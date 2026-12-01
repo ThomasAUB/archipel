@@ -268,3 +268,31 @@ fn notes_without_links_or_previous_tag() {
     );
     assert_eq!(notes, "## Fixes\n\n- #12 stays text\n");
 }
+
+#[test]
+fn reads_the_release_settings() {
+    use archipel_model::project::ProjectSettings;
+
+    let mut settings = ProjectSettings::default();
+    assert_eq!(tag_format(&settings, &["1.0.0", "1.1.0"]), "{version}");
+    assert_eq!(notes_frame(&settings), (None, None));
+    assert_eq!(
+        commit_message(&settings, &v("1.2.0")),
+        "Bump version to 1.2.0"
+    );
+
+    settings.release_tag_format = Some("app-{version}".into());
+    settings.release_notes_template = Some("Hello\n\n{notes}\n\nBye".into());
+    settings.release_commit_message = Some("chore(release): {version}".into());
+    assert_eq!(tag_format(&settings, &["1.0.0"]), "app-{version}");
+    assert_eq!(notes_frame(&settings), (Some("Hello\n\n"), Some("\n\nBye")));
+    assert_eq!(
+        commit_message(&settings, &v("1.2.0")),
+        "chore(release): 1.2.0"
+    );
+
+    settings.release_notes_template = Some("Header only".into());
+    assert_eq!(notes_frame(&settings), (Some("Header only"), None));
+    settings.release_notes_template = Some("{notes}\nFooter".into());
+    assert_eq!(notes_frame(&settings), (None, Some("\nFooter")));
+}

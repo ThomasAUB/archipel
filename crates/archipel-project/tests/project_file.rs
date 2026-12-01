@@ -11,6 +11,7 @@ use archipel_model::project::{
     ConventionalCommits, MessageTemplateDef, ProjectDef, ProjectLocation, ProjectSettings,
     RepoEntry,
 };
+use archipel_model::release::{BumpKind, BumpRule};
 use archipel_project::{FileProjectSource, PROJECT_FILE_NAME};
 
 fn source() -> FileProjectSource {
@@ -51,6 +52,27 @@ fn sample(root: &Path) -> ProjectDef {
             icon: Some("🚀".to_owned()),
             conventional_commits: ConventionalCommits::On,
             conventional_types: vec!["feat".to_owned(), "deps".to_owned()],
+            release_tag_format: Some("app-{version}".to_owned()),
+            release_notes_template: Some("{notes}\n\nThanks!".to_owned()),
+            release_draft: true,
+            release_commit_message: Some("chore: release {version}".to_owned()),
+            release_bump: vec![
+                BumpRule {
+                    file: "Cargo.lock".to_owned(),
+                    kind: BumpKind::Line,
+                    pattern: "version = \"{version}\"".to_owned(),
+                    anchors: vec![
+                        "name = \"archipel-*\"".to_owned(),
+                        "name = \"xtask\"".to_owned(),
+                    ],
+                },
+                BumpRule {
+                    file: "CHANGELOG.md".to_owned(),
+                    kind: BumpKind::Block,
+                    pattern: "## [{version}] - {date}\n\n{notes}\n".to_owned(),
+                    anchors: Vec::new(),
+                },
+            ],
         },
     }
 }
@@ -305,4 +327,64 @@ fn save_overwrites_atomically_without_leftovers() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(names, [PROJECT_FILE_NAME]);
+}
+
+#[test]
+fn reads_release_settings_written_by_hand() {
+    let (_dir, result) = load_text(
+        r##"
+version = 1
+name = "p"
+
+[settings]
+release_tag_format = "  v{version} "
+release_notes_template = "   "
+release_draft = true
+
+[[settings.release_bump]]
+file = 'pkg\package.json '
+pattern = '  "version": "{version}",'
+anchors = [' "name": "app",', "  "]
+
+[[settings.release_bump]]
+file = "CHANGELOG.md"
+kind = "block"
+pattern = "# {version}\n\n{notes}\n"
+
+[[settings.release_bump]]
+file = ""
+pattern = "dropped: no file"
+"##,
+    );
+    let settings = result.unwrap().settings;
+    assert_eq!(settings.release_tag_format.as_deref(), Some("v{version}"));
+    assert_eq!(settings.release_notes_template, None);
+    assert!(settings.release_draft);
+    assert_eq!(settings.release_commit_message, None);
+    assert_eq!(
+        settings.release_bump,
+        [
+            BumpRule {
+                file: "pkg/package.json".to_owned(),
+                kind: BumpKind::Line,
+                // Whole-line patterns keep their indentation.
+                pattern: "  \"version\": \"{version}\",".to_owned(),
+                anchors: vec!["\"name\": \"app\",".to_owned()],
+            },
+            BumpRule {
+                file: "CHANGELOG.md".to_owned(),
+                kind: BumpKind::Block,
+                pattern: "# {version}\n\n{notes}\n".to_owned(),
+                anchors: Vec::new(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn rejects_an_unknown_bump_kind() {
+    let (_dir, result) = load_text(
+        "version = 1\nname = \"p\"\n\n[[settings.release_bump]]\nfile = \"a\"\nkind = \"sed\"\npattern = \"x\"\n",
+    );
+    assert!(matches!(result, Err(ProjectError::Invalid { .. })));
 }
