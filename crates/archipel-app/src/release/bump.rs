@@ -15,6 +15,7 @@ use std::sync::LazyLock;
 
 use archipel_model::diff::{FileDiff, LineOrigin};
 use archipel_model::release::{BumpKind, BumpRule};
+use archipel_ops::FileEdit;
 use regex::Regex;
 
 use super::Version;
@@ -701,3 +702,53 @@ pub fn leftover_versions(
 
 #[cfg(test)]
 mod tests;
+
+/// The file edits of a version bump ([`bump_edits`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BumpEdits {
+    /// The files the rules change.
+    pub edits: Vec<FileEdit>,
+    /// Files with rules that changed nothing (already bumped, or the
+    /// rules no longer match): worth a warning.
+    pub unchanged: Vec<String>,
+    /// Files with rules that cannot be read (missing, not UTF-8).
+    pub unreadable: Vec<String>,
+}
+
+/// Applies the bump `rules` to the files they name, read with `read`
+/// (`None`: missing): the edits of the bump commit, each file once.
+#[must_use]
+pub fn bump_edits(
+    rules: &[BumpRule],
+    cx: &BumpContext,
+    mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> BumpEdits {
+    let mut files: Vec<&str> = Vec::new();
+    for rule in rules {
+        if !files.contains(&rule.file.as_str()) {
+            files.push(&rule.file);
+        }
+    }
+    let mut out = BumpEdits::default();
+    for file in files {
+        let Some(bytes) = read(file) else {
+            out.unreadable.push(file.to_owned());
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            out.unreadable.push(file.to_owned());
+            continue;
+        };
+        let applied = apply_bump_rules(file, text, rules, cx);
+        if applied.changes == 0 || applied.content == text {
+            out.unchanged.push(file.to_owned());
+        } else {
+            out.edits.push(FileEdit {
+                path: file.to_owned(),
+                contents: applied.content.into_bytes(),
+                expected: bytes,
+            });
+        }
+    }
+    out
+}

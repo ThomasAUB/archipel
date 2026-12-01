@@ -219,7 +219,8 @@ impl UndoService {
             | K::BranchDelete
             | K::BranchRename
             | K::TagCreate
-            | K::TagDelete => {
+            | K::TagDelete
+            | K::VersionBump => {
                 self.check_unchanged(repo, entry, from)?;
                 // A commit's "before" had its changes staged: move the branch only.
                 let soft = matches!(entry.kind, K::Commit | K::Amend);
@@ -725,8 +726,10 @@ impl UndoService {
         Ok(())
     }
 
-    /// Undoes (or redoes) every entry of a batch as one unit, newest first,
-    /// with a per-repo report. `locate` maps a repo id to its path.
+    /// Undoes (or redoes) every entry of a batch as one unit, with a
+    /// per-repo report: newest first to undo, oldest first to redo (a
+    /// release's tag comes back after its bump commit). `locate` maps a
+    /// repo id to its path.
     pub fn execute_batch(
         &self,
         batch: BatchId,
@@ -734,7 +737,10 @@ impl UndoService {
         locate: &dyn Fn(RepoId) -> Option<RepoPath>,
     ) -> Result<BatchReport<Option<String>>, OpError> {
         let mut entries = self.journal.store().batch(batch)?;
-        entries.sort_by_key(|e| std::cmp::Reverse(e.id));
+        entries.sort_by_key(|e| e.id);
+        if direction == Direction::Undo {
+            entries.reverse();
+        }
         let mut report = BatchReport::default();
         for entry in entries {
             let outcome = match locate(entry.repo) {

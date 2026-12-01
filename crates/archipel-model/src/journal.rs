@@ -100,6 +100,9 @@ pub enum OperationKind {
     WorktreeRemove,
     /// A conflicted file marked resolved (the merge view).
     Resolve,
+    /// The version bump commit of a release: its files were clean before,
+    /// so undoing it takes them back too (unlike [`Self::Commit`]).
+    VersionBump,
 }
 
 /// Whether an entry is currently applied or has been undone.
