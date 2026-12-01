@@ -15,7 +15,8 @@ pub enum BumpKind {
 }
 
 /// One rule of a version bump, learned from a past bump commit (the
-/// release template) and saved in `archipel.toml` as `[[release_bump]]`.
+/// release template) and saved in `archipel.toml` as `[[repo.release_bump]]`
+/// (or, as the project default, `[[settings.release_bump]]`).
 ///
 /// The pattern holds placeholders: `{version}` (`1.2.3`), `{major}`,
 /// `{minor}`, `{patch}`, `{counter}` (a number going up by one), `{date}`

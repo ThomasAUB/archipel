@@ -20,9 +20,32 @@ pub struct RepoEntry {
     /// worktree (`/`-relative glob patterns, e.g. `.env`), spec §10.
     #[serde(default)]
     pub copy_to_worktrees: Vec<String>,
+    /// The message of this repo's version bump commit, overriding the
+    /// project's [`ProjectSettings::release_commit_message`].
+    #[serde(default)]
+    pub release_commit_message: Option<String>,
+    /// This repo's version bump rules (`[[repo.release_bump]]`), learned
+    /// from its release template; when empty, the repo learns them from
+    /// its last bump commit, else uses the project's
+    /// [`ProjectSettings::release_bump`].
+    #[serde(default)]
+    pub release_bump: Vec<crate::release::BumpRule>,
 }
 
 impl RepoEntry {
+    /// An entry for `path` with nothing else set.
+    #[must_use]
+    pub fn new(path: RepoPath) -> Self {
+        Self {
+            path,
+            alias: None,
+            category: None,
+            copy_to_worktrees: Vec::new(),
+            release_commit_message: None,
+            release_bump: Vec::new(),
+        }
+    }
+
     /// Name shown in the UI.
     #[must_use]
     pub fn display_name(&self) -> String {
@@ -65,11 +88,12 @@ pub struct ProjectSettings {
     pub release_notes_template: Option<String>,
     /// Create forge releases as drafts by default.
     pub release_draft: bool,
-    /// The message of the version bump commit (`Bump version to {version}`),
-    /// learned from the release template.
+    /// The message of the version bump commit (`Bump version to {version}`)
+    /// of the repos setting none ([`RepoEntry::release_commit_message`]).
     pub release_commit_message: Option<String>,
-    /// The version bump rules learned from the release template, editable
-    /// by hand (`[[settings.release_bump]]`).
+    /// The version bump rules of the repos having none of their own and
+    /// none to learn ([`RepoEntry::release_bump`]), written by hand
+    /// (`[[settings.release_bump]]`).
     pub release_bump: Vec<crate::release::BumpRule>,
 }
 

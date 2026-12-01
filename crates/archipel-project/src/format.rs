@@ -12,6 +12,13 @@
 //! alias = "libfoo"
 //! category = "libs"     # sidebar group (spec §1)
 //! copy_to_worktrees = [".env"]  # copied into new worktrees (spec §10)
+//! release_commit_message = "release {version}"  # overrides the project's
+//!
+//! # This repo's version bump rules, learned from its release template
+//! # (issue #142); same fields as `[[settings.release_bump]]` below.
+//! [[repo.release_bump]]
+//! file = "version.txt"
+//! pattern = "{version}"
 //!
 //! [settings]
 //! require_same_branch = true
@@ -34,7 +41,8 @@
 //! name = "fix"
 //! body = "{ticket} fix: "
 //!
-//! # Version bump rules learned from a release template (issue #142).
+//! # Version bump rules of the repos with none of their own and no release
+//! # template to learn them from (issue #142).
 //! [[settings.release_bump]]
 //! file = "Cargo.lock"
 //! pattern = 'version = "{version}"'
@@ -91,6 +99,10 @@ struct RepoV1 {
     category: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     copy_to_worktrees: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_commit_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    release_bump: Vec<BumpRuleV1>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +164,42 @@ fn is_line(value: &BumpKind) -> bool {
     *value == BumpKind::Line
 }
 
+impl From<BumpRuleV1> for BumpRule {
+    fn from(r: BumpRuleV1) -> Self {
+        Self {
+            file: r.file.trim().replace('\\', "/"),
+            kind: r.kind,
+            // A pattern keeps its spaces: it is matched against whole lines.
+            pattern: r.pattern,
+            anchors: r
+                .anchors
+                .into_iter()
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+                .collect(),
+        }
+    }
+}
+
+impl From<&BumpRule> for BumpRuleV1 {
+    fn from(r: &BumpRule) -> Self {
+        Self {
+            file: r.file.clone(),
+            kind: r.kind,
+            pattern: r.pattern.clone(),
+            anchors: r.anchors.clone(),
+        }
+    }
+}
+
+/// Bump rules as read: cleaned up, those missing a file or pattern dropped.
+fn bump_rules(raw: Vec<BumpRuleV1>) -> Vec<BumpRule> {
+    raw.into_iter()
+        .map(BumpRule::from)
+        .filter(|r| !r.file.is_empty() && !r.pattern.trim().is_empty())
+        .collect()
+}
+
 /// A setting holding text: trimmed, `None` when empty.
 fn non_empty(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
@@ -208,6 +256,8 @@ pub(crate) fn render(file: &Path, project: &ProjectDef) -> Result<String, Projec
                 alias: entry.alias.clone(),
                 category: entry.category.clone(),
                 copy_to_worktrees: entry.copy_to_worktrees.clone(),
+                release_commit_message: entry.release_commit_message.clone(),
+                release_bump: entry.release_bump.iter().map(BumpRuleV1::from).collect(),
             })
         })
         .collect::<Result<Vec<_>, ProjectError>>()?;
@@ -270,6 +320,8 @@ fn resolve_repos(file: &Path, base: &Path, raw: Vec<RepoV1>) -> Vec<RepoEntry> {
                 .map(|p| p.trim().replace('\\', "/"))
                 .filter(|p| !p.is_empty())
                 .collect(),
+            release_commit_message: non_empty(repo.release_commit_message),
+            release_bump: bump_rules(repo.release_bump),
         });
     }
     repos
@@ -303,23 +355,7 @@ impl From<SettingsV1> for ProjectSettings {
             release_notes_template: non_empty(raw.release_notes_template),
             release_draft: raw.release_draft,
             release_commit_message: non_empty(raw.release_commit_message),
-            // A pattern keeps its spaces: it is matched against whole lines.
-            release_bump: raw
-                .release_bump
-                .into_iter()
-                .map(|r| BumpRule {
-                    file: r.file.trim().replace('\\', "/"),
-                    kind: r.kind,
-                    pattern: r.pattern,
-                    anchors: r
-                        .anchors
-                        .into_iter()
-                        .map(|a| a.trim().to_owned())
-                        .filter(|a| !a.is_empty())
-                        .collect(),
-                })
-                .filter(|r| !r.file.is_empty() && !r.pattern.trim().is_empty())
-                .collect(),
+            release_bump: bump_rules(raw.release_bump),
         }
     }
 }
@@ -347,16 +383,7 @@ impl From<&ProjectSettings> for SettingsV1 {
             release_notes_template: settings.release_notes_template.clone(),
             release_draft: settings.release_draft,
             release_commit_message: settings.release_commit_message.clone(),
-            release_bump: settings
-                .release_bump
-                .iter()
-                .map(|r| BumpRuleV1 {
-                    file: r.file.clone(),
-                    kind: r.kind,
-                    pattern: r.pattern.clone(),
-                    anchors: r.anchors.clone(),
-                })
-                .collect(),
+            release_bump: settings.release_bump.iter().map(BumpRuleV1::from).collect(),
         }
     }
 }
