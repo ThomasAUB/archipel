@@ -208,16 +208,62 @@ impl IndexWriter for GitCli {
             )?;
         }
         if !untracked.is_empty() {
+            // A single `-f` silently skips nested repositories, such as the
+            // folder a submodule leaves behind once checked out away.
+            let force: &[&str] = if self.nested_repos(repo, &untracked)?.is_empty() {
+                &["-f"]
+            } else {
+                &["-f", "-f"]
+            };
             self.runner.run(
-                Cmd::new(
-                    repo.as_path(),
-                    CmdKind::Write,
-                    &["clean", "-f", "-d", "-q", "--"],
-                )
-                .args(untracked.iter().map(String::as_str)),
+                Cmd::new(repo.as_path(), CmdKind::Write, &["clean"])
+                    .args(force.iter().copied())
+                    .args(["-d", "-q", "--"])
+                    .args(untracked.iter().map(String::as_str)),
             )?;
         }
         Ok(())
+    }
+}
+
+impl GitCli {
+    /// The nested repositories `git clean` would only remove when forced
+    /// twice, among the untracked `paths`. Only checkouts whose `.git` is a
+    /// link (a submodule's: its clone lives on under the parent's
+    /// `.git/modules`) qualify: a repository with its own `.git` folder
+    /// holds its whole history, so it is refused.
+    fn nested_repos(&self, repo: &RepoPath, paths: &[String]) -> Result<Vec<String>, GitError> {
+        let would_remove = |force: &[&str]| -> Result<Vec<String>, GitError> {
+            let out = self.runner.run(
+                Cmd::new(repo.as_path(), CmdKind::Read, &["clean", "-n", "-d"])
+                    .args(force.iter().copied())
+                    .arg("--")
+                    .args(paths.iter().map(String::as_str)),
+            )?;
+            Ok(out
+                .stdout_text()
+                .lines()
+                .filter_map(|l| l.strip_prefix("Would remove "))
+                .map(str::to_owned)
+                .collect())
+        };
+        let plain = would_remove(&[])?;
+        let nested: Vec<String> = would_remove(&["-f", "-f"])?
+            .into_iter()
+            .filter(|p| !plain.contains(p))
+            .collect();
+        let owned: Vec<&str> = nested
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !repo.as_path().join(p).join(".git").is_file())
+            .collect();
+        if !owned.is_empty() {
+            return Err(GitError::InvalidRequest(format!(
+                "{} is a Git repository of its own: delete it by hand to drop its history",
+                owned.join(", ")
+            )));
+        }
+        Ok(nested)
     }
 }
 
@@ -530,11 +576,18 @@ impl WorktreeSnapshots for GitCli {
         // Submodules: `restore` skips them, check their commit out directly.
         for (path, oid) in self.gitlinks(repo, Some(&snapshot.to_hex()), &paths)? {
             let dir = repo.as_path().join(&path);
-            self.runner.run(Cmd::new(
-                &dir,
-                CmdKind::Write,
-                &["checkout", "-q", "--detach", &oid],
-            ))?;
+            // Its folder deleted (a discarded stale submodule): link it back
+            // to its clone, whose files are all missing, hence the force.
+            let relinked = !dir.join(".git").exists();
+            if relinked {
+                relink_submodule(repo, &path, &dir)?;
+            }
+            let force: &[&str] = if relinked { &["-f"] } else { &[] };
+            self.runner.run(
+                Cmd::new(&dir, CmdKind::Write, &["checkout", "-q"])
+                    .args(force.iter().copied())
+                    .args(["--detach", &oid]),
+            )?;
         }
         Ok(())
     }
@@ -558,6 +611,25 @@ impl GitCli {
         ))?;
         Ok(nul_separated(&out.stdout))
     }
+}
+
+/// Points the empty folder `dir` of the submodule at `path` back to its
+/// clone under the Git directory's `modules` (where `git submodule` keeps
+/// it, named after its path by default), as Git's own `.git` link file.
+fn relink_submodule(repo: &RepoPath, path: &str, dir: &Path) -> Result<(), GitError> {
+    let module = GitDirs::locate(repo.as_path())?
+        .git_dir
+        .join("modules")
+        .join(path);
+    if !module.join("HEAD").is_file() {
+        return Err(GitError::InvalidRequest(format!(
+            "the clone of submodule {path} is gone: run a submodule update to bring it back"
+        )));
+    }
+    let io = |e: std::io::Error| GitError::InvalidRequest(format!("{path}: {e}"));
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let gitdir = module.to_string_lossy().replace('\\', "/");
+    std::fs::write(dir.join(".git"), format!("gitdir: {gitdir}\n")).map_err(io)
 }
 
 /// The non-empty records of NUL-separated command output.

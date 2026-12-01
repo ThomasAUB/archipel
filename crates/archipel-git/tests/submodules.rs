@@ -138,6 +138,59 @@ fn discard_drops_changes_inside_a_submodule() {
 }
 
 #[test]
+fn discard_removes_a_stale_submodule_folder() {
+    let (parent, _lib, _) = parent_with_submodule();
+    // Back to a commit without the submodule: Git leaves its folder behind,
+    // untracked (a nested repository `git clean -f` skips).
+    parent.git(&["checkout", "-q", "HEAD~1"]).unwrap();
+    let cli = GitCli::default();
+    let repo = RepoPath::new(parent.path());
+    let paths: Vec<String> = cli
+        .changes(&repo)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    assert!(paths.iter().any(|p| p.starts_with("libs")), "{paths:?}");
+
+    // As the app does: a snapshot first, for undo.
+    let snapshot = cli.snapshot_paths(&repo, &paths).unwrap();
+    cli.discard(&repo, &paths).unwrap();
+    assert!(!parent.path().join("libs/lib").exists());
+    assert!(cli.changes(&repo).unwrap().is_empty());
+    // The module's clone stays under `.git/modules` for a later checkout.
+    assert!(parent.path().join(".git/modules/libs/lib").is_dir());
+
+    // Undo brings the folder back, checked out as it was.
+    cli.restore_paths(&repo, snapshot.unwrap()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(parent.path().join("libs/lib/lib.txt")).unwrap(),
+        "v1\n"
+    );
+    let sub_status =
+        archipel_fixtures::git(&parent.path().join("libs/lib"), &["status", "--porcelain"])
+            .unwrap();
+    assert!(sub_status.trim().is_empty(), "{sub_status}");
+}
+
+#[test]
+fn discard_keeps_a_nested_repository_that_is_not_a_submodule() {
+    let parent = TestRepo::new().unwrap();
+    parent.write("app.txt", "app\n").unwrap();
+    parent.commit_all("app").unwrap();
+    let nested = parent.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    archipel_fixtures::git(&nested, &["init", "-q"]).unwrap();
+    archipel_fixtures::write_file(&nested, "own.txt", "history\n").unwrap();
+    let cli = GitCli::default();
+    let repo = RepoPath::new(parent.path());
+
+    // Its own `.git` folder holds its whole history: never deleted.
+    assert!(cli.discard(&repo, &["nested/".to_owned()]).is_err());
+    assert!(nested.join("own.txt").exists());
+}
+
+#[test]
 fn add_clones_and_stages_a_new_submodule() {
     let lib = TestRepo::new().unwrap();
     lib.write(
