@@ -291,6 +291,9 @@ impl ReleaseDialog {
             .map_or(FIRST_VERSION, |(_, v)| v.bump(bump));
         row.version
             .update(cx, |v, cx| v.set_value(version.to_string(), window, cx));
+        // `set_value` emits no `InputEvent::Change`, so the subscription
+        // that refreshes the preview on typing does not fire.
+        self.refresh_preview(i, window, cx);
     }
 
     fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
