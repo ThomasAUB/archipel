@@ -435,6 +435,8 @@ pub(crate) struct BuildSpec<'a> {
     pub(crate) history: &'a dyn HistoryReader,
     pub(crate) repo: &'a RepoPath,
     pub(crate) order: WalkOrder,
+    /// Commits the walk also starts from, besides the refs.
+    pub(crate) extra: &'a [Oid],
     pub(crate) key: u64,
 }
 
@@ -489,9 +491,10 @@ fn build_into(
         .write_all(&[0u8; 64])
         .map_err(|e| GraphError::io(tmp, e))?;
     let mut failure = None;
-    spec.history.walk_topology(
+    spec.history.walk_topology_with(
         spec.repo,
         spec.order,
+        spec.extra,
         &mut |node| {
             if let Err(e) = builder.push(&node) {
                 failure = Some(e);

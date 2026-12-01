@@ -127,6 +127,19 @@ pub trait HistoryReader: Send + Sync {
         sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
         cancel: &CancelToken,
     ) -> Result<(), GitError>;
+    /// [`walk_topology`](Self::walk_topology), also from the commits
+    /// `extra` (the reflog's lost commits). The default ignores them.
+    fn walk_topology_with(
+        &self,
+        repo: &RepoPath,
+        order: WalkOrder,
+        extra: &[Oid],
+        sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
+        cancel: &CancelToken,
+    ) -> Result<(), GitError> {
+        let _ = extra;
+        self.walk_topology(repo, order, sink, cancel)
+    }
     /// Loads display metadata for the given commits (in the same order).
     fn commit_meta(&self, repo: &RepoPath, oids: &[Oid]) -> Result<Vec<CommitMeta>, GitError>;
     /// Full message of a commit, trailing newlines trimmed.

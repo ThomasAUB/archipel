@@ -110,6 +110,8 @@ pub(crate) struct BuildJob {
     pub(crate) history: Arc<dyn HistoryReader>,
     pub(crate) repo: RepoPath,
     pub(crate) order: WalkOrder,
+    /// Commits the walk also starts from (the reflog's lost ones).
+    pub(crate) extra: Vec<Oid>,
     pub(crate) key: u64,
     pub(crate) checkpoint_interval: u32,
     pub(crate) head_rows: u32,
@@ -179,6 +181,7 @@ impl Stream {
             history: job.history.as_ref(),
             repo: &job.repo,
             order: job.order,
+            extra: &job.extra,
             key: job.key,
         };
         topology::build(&spec, &relay, &self.abort, &mut |row, node| {
