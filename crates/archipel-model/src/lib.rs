@@ -25,6 +25,7 @@ pub mod journal;
 pub mod ports;
 pub mod project;
 pub mod refs;
+pub mod release;
 pub mod requests;
 pub mod settings;
 pub mod stats;
