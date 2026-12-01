@@ -177,11 +177,23 @@ pub fn install_update(new: &Path, current: &Path) -> Result<(), ForgeError> {
 }
 
 /// Options of [`compose_with`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ComposeOptions {
     /// Credential helper handed to every `git` command (see
     /// [`credential_helper_command`]); only for a binary answering it.
     pub credential_helper: Option<String>,
+    /// Forge ports used instead of GitHub and GitLab over HTTPS (tests
+    /// running real Git against a fake forge).
+    pub forge: Option<ForgePorts>,
+}
+
+impl std::fmt::Debug for ComposeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComposeOptions")
+            .field("credential_helper", &self.credential_helper)
+            .field("forge", &self.forge.as_ref().map(|_| "custom"))
+            .finish()
+    }
 }
 
 /// Everything a binary needs.
@@ -344,7 +356,9 @@ pub fn compose_with(dirs: AppDirs, options: ComposeOptions) -> Result<Compositio
         stats: store,
         caches: Arc::new(CacheRegistry::new()),
         cache_dir: dirs.cache.clone(),
-        forge: forge_ports(&settings, &dirs),
+        forge: options
+            .forge
+            .unwrap_or_else(|| forge_ports(&settings, &dirs)),
         updates: release_feed(&settings),
         terminals: Arc::new(PtyTerminals::new()),
     };

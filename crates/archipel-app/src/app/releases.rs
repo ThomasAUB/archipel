@@ -11,9 +11,9 @@
 use std::collections::HashMap;
 
 use archipel_model::diff::FileDiff;
-use archipel_model::forge::{ForgeKind, ForgeRepo, ReleaseRef};
+use archipel_model::forge::{ForgeKind, ForgeRepo, ReleaseDraft, ReleaseRef};
 use archipel_model::ports::DiffReader;
-use archipel_model::project::ProjectSettings;
+use archipel_model::project::{ConventionalCommits, ProjectSettings};
 use archipel_model::release::BumpRule;
 use archipel_model::{CancelToken, Oid, RepoId, RepoPath, Timestamp};
 use archipel_ops::batch::BatchTarget;
@@ -21,17 +21,20 @@ use archipel_ops::{GitPorts, OpClass, OpError, OpHandle, OpSpec, PushState, Rele
 
 use super::forge_flow::{forge_repo, upstream_remote};
 use super::{App, AppError, AppEvent, lock};
-use crate::message::conventional_types;
+use crate::message::{conventional_types, follows_convention};
 use crate::release::bump::{
     BumpContext, BumpEdits, bump_edits, find_template, learn_bump_rules, message_template,
 };
 use crate::release::{
     LinkStyle, NextVersion, NotesOptions, RepoLinks, Version, forge_release_draft, iso_date,
-    latest_release, next_version, notes_frame, release_notes, split_tag, tag_format,
+    latest_release, notes_frame, release_notes, split_tag, suggest_version, tag_format,
 };
 
 /// Most unreleased commits read per repo (the notes list them all).
 const MAX_COMMITS: usize = 1000;
+
+/// Recent commits telling whether a repo follows Conventional Commits.
+const CONVENTION_SAMPLE: usize = 50;
 
 /// Most commits searched for the release template, below the latest
 /// release.
@@ -123,6 +126,60 @@ pub struct ReleaseOutcome {
     pub result: Result<Released, String>,
     /// The forge release, when one was asked for and the push went through.
     pub forge: Option<Result<ReleaseRef, String>>,
+    /// The forge release asked for: where, and what.
+    pub forge_target: Option<(ForgeRepo, ReleaseDraft)>,
+}
+
+impl ReleaseOutcome {
+    /// Whether a step failed after the release was made locally (the push,
+    /// the forge release): [`App::retry_release`] takes it up again.
+    #[must_use]
+    pub fn can_retry(&self) -> bool {
+        match &self.result {
+            Ok(r) => {
+                matches!(r.push, PushState::Failed(_))
+                    || matches!(self.forge, Some(Err(_)))
+                    || (self.forge.is_none()
+                        && self.forge_target.is_some()
+                        && matches!(r.push, PushState::Pushed(_)))
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Whether every step asked for went through.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.result.is_ok() && !self.can_retry()
+    }
+}
+
+/// One line telling how a release went: the repos released (with their
+/// tag), then how many need a retry and how many failed.
+#[must_use]
+pub fn release_summary(outcomes: &[ReleaseOutcome]) -> String {
+    let released: Vec<String> = outcomes
+        .iter()
+        .filter(|o| o.result.is_ok())
+        .map(|o| format!("{} {}", o.name, o.tag))
+        .collect();
+    let mut parts = Vec::new();
+    if !released.is_empty() {
+        parts.push(format!("Released {}", released.join(", ")));
+    }
+    let retry = outcomes.iter().filter(|o| o.can_retry()).count();
+    if retry > 0 {
+        parts.push(format!("{retry} to retry"));
+    }
+    let failed = outcomes.iter().filter(|o| o.result.is_err()).count();
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if parts.is_empty() {
+        "Nothing released".to_owned()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 /// What a repo learned from its release template.
@@ -250,11 +307,23 @@ fn read_candidate(
     };
     let truncated = commits.len() > MAX_COMMITS;
     commits.truncate(MAX_COMMITS);
-    let suggested = next_version(
-        latest.as_ref().map(|(_, v)| v),
-        &commits,
-        &conventional_types(settings),
-    );
+    let conventional = match settings.conventional_commits {
+        ConventionalCommits::On => true,
+        ConventionalCommits::Off => false,
+        ConventionalCommits::Auto => match summary.head_oid {
+            Some(head) => {
+                let recent: Vec<String> = git
+                    .history
+                    .commits_between(path, None, head, CONVENTION_SAMPLE, cancel)?
+                    .into_iter()
+                    .map(|c| c.meta.summary)
+                    .collect();
+                follows_convention(&recent, &conventional_types(settings))
+            }
+            None => false,
+        },
+    };
+    let suggested = suggest_version(latest.as_ref().map(|(_, v)| v), &commits, conventional);
     let (rules, learned_from, learned_message) = if settings.release_bump.is_empty() {
         match &latest {
             Some(latest) => match learn(git, diffs, path, &tags, &format, latest, cancel)? {
@@ -457,9 +526,18 @@ impl App {
                 Some(archipel_ops::Outcome::Skipped(why)) => Err(why.clone()),
                 None => Err("not released".to_owned()),
             };
+            let forge_target = plan.forge.clone().filter(|_| plan.push).map(|f| {
+                let draft = forge_release_draft(
+                    &settings,
+                    &plan.version,
+                    plan.preview.tag.trim(),
+                    &plan.preview.notes,
+                );
+                (f, draft)
+            });
             let pushed = matches!(&result, Ok(r) if matches!(r.push, PushState::Pushed(_)));
-            if pushed && let Some(job) = self.start_forge_release(&settings, plan) {
-                forge_jobs.push((outcomes.len(), job));
+            if pushed && let Some(target) = &forge_target {
+                forge_jobs.push((outcomes.len(), self.start_forge_release(repo, target)));
             }
             outcomes.push(ReleaseOutcome {
                 repo,
@@ -467,6 +545,7 @@ impl App {
                 tag: plan.preview.tag.trim().to_owned(),
                 result,
                 forge: None,
+                forge_target,
             });
         }
         for (i, handle) in forge_jobs {
@@ -481,40 +560,73 @@ impl App {
         for o in &outcomes {
             self.refresh_repo(o.repo);
         }
-        let done = outcomes.iter().filter(|o| o.result.is_ok()).count();
-        let failed = outcomes.len() - done;
-        self.emit(AppEvent::BatchFinished(
-            "Release".to_owned(),
-            done,
-            failed,
-            0,
-        ));
+        self.emit(AppEvent::Notice(release_summary(&outcomes)));
         Ok(outcomes)
     }
 
-    /// Creates the forge release of `plan` (once pushed), when it asks
-    /// for one.
+    /// Takes up a release whose push or forge release failed: pushes the
+    /// branch and tag again when the push failed, then creates the forge
+    /// release when one was asked for and is missing. Returns the outcome
+    /// updated.
+    pub async fn retry_release(&self, mut outcome: ReleaseOutcome) -> ReleaseOutcome {
+        let Ok(released) = &mut outcome.result else {
+            return outcome;
+        };
+        if let PushState::Failed(_) = released.push {
+            let path = self.path_of(outcome.repo);
+            released.push = match path {
+                None => PushState::Failed(OpError::Refused(
+                    "the repository is not in the project anymore".into(),
+                )),
+                Some(path) => {
+                    let tag = outcome.tag.clone();
+                    let pushed = self
+                        .submit_repo_job(
+                            &path,
+                            OpClass::Network,
+                            format!("Push {tag}"),
+                            move |a, p, op| a.push_release(p, &tag, op, op.cancel()),
+                        )
+                        .wait()
+                        .await;
+                    match pushed {
+                        Ok(remote) => PushState::Pushed(remote),
+                        Err(e) => PushState::Failed(e),
+                    }
+                }
+            };
+        }
+        let pushed = matches!(released.push, PushState::Pushed(_));
+        if pushed
+            && !matches!(outcome.forge, Some(Ok(_)))
+            && let Some(target) = &outcome.forge_target
+        {
+            let created = self.start_forge_release(outcome.repo, target).wait().await;
+            outcome.forge = Some(created.map_err(|e| e.to_string()));
+        }
+        self.refresh_repo(outcome.repo);
+        self.emit(AppEvent::Notice(release_summary(std::slice::from_ref(
+            &outcome,
+        ))));
+        outcome
+    }
+
+    /// Creates the forge release `target` of `repo` (once pushed).
     fn start_forge_release(
         &self,
-        settings: &ProjectSettings,
-        plan: &ReleasePlan,
-    ) -> Option<OpHandle<ReleaseRef>> {
-        let forge_repo = plan.forge.clone()?;
-        let draft = forge_release_draft(
-            settings,
-            &plan.version,
-            plan.preview.tag.trim(),
-            &plan.preview.notes,
-        );
+        repo: RepoId,
+        (forge_repo, draft): &(ForgeRepo, ReleaseDraft),
+    ) -> OpHandle<ReleaseRef> {
         let forge = self.services.forge.clone();
+        let (forge_repo, draft) = (forge_repo.clone(), draft.clone());
         let spec = OpSpec::new(
-            Some(plan.repo),
+            Some(repo),
             OpClass::Network,
             format!("Create the release {} on {}", draft.tag, forge_repo.path),
         );
-        Some(self.scheduler.submit(spec, move |_| {
+        self.scheduler.submit(spec, move |_| {
             Ok(forge.releases.create_release(&forge_repo, &draft)?)
-        }))
+        })
     }
 
     /// Saves the bump `rules` and commit `message` learned from a release

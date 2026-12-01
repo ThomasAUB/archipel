@@ -103,10 +103,7 @@ impl RepoActions {
         let push = match remote {
             None => PushState::Local,
             Some(remote) => {
-                let pushed = self
-                    .push(repo, &PushRequest::default(), progress, cancel, batch)
-                    .and_then(|()| self.push_tag(repo, &remote, &request.tag, progress, cancel));
-                match pushed {
+                match self.push_to(repo, &remote, &request.tag, progress, cancel, batch) {
                     Ok(()) => PushState::Pushed(remote),
                     Err(e) => PushState::Failed(e),
                 }
@@ -117,6 +114,46 @@ impl RepoActions {
             tag: request.tag.clone(),
             push,
         })
+    }
+
+    /// Pushes the branch of a release made locally, then its `tag`, to the
+    /// branch's upstream remote (retrying a failed push). Returns the remote.
+    pub fn push_release(
+        &self,
+        repo: &RepoPath,
+        tag: &str,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<String, OpError> {
+        let git = self.ports();
+        if git.refs.resolve(repo, &tag_ref(tag))?.is_none() {
+            return Err(OpError::Refused(format!("tag {tag} no longer exists")));
+        }
+        let summary = git.status.summary(repo)?;
+        let Some(upstream) = &summary.upstream else {
+            return Err(OpError::Refused(
+                "the branch has no upstream: publish it first".into(),
+            ));
+        };
+        let remotes = git.remotes.remotes(repo)?;
+        let names: Vec<&str> = remotes.iter().map(|r| r.name.as_str()).collect();
+        let remote = split_remote_ref(&upstream.name, &names).0.to_owned();
+        self.push_to(repo, &remote, tag, progress, cancel, None)?;
+        Ok(remote)
+    }
+
+    /// Pushes the branch to its upstream (journaled), then `tag` to `remote`.
+    fn push_to(
+        &self,
+        repo: &RepoPath,
+        remote: &str,
+        tag: &str,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+        batch: Option<BatchId>,
+    ) -> Result<(), OpError> {
+        self.push(repo, &PushRequest::default(), progress, cancel, batch)?;
+        self.push_tag(repo, remote, tag, progress, cancel)
     }
 
     /// Why `repo` cannot be released as `request` asks, else the remote to

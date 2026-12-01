@@ -328,3 +328,14 @@ fn dates_and_unreleased_counts() {
     assert_eq!(unreleased_since("v1.2.0"), None);
     assert_eq!(unreleased_since("nightly-3-gabc"), None);
 }
+
+#[test]
+fn a_short_release_of_a_conventional_repo_still_bumps_by_type() {
+    // One commit is too few to tell the convention: the repo's history did.
+    let next = suggest_version(Some(&v("1.2.3")), &["feat: one thing"], true);
+    assert_eq!((next.version, next.bump), (v("1.3.0"), Bump::Minor));
+    assert!(next.conventional);
+    let next = suggest_version(Some(&v("1.2.3")), &["feat: one thing"], false);
+    assert_eq!(next.version, v("1.2.4"));
+    assert_eq!(commits_bump(&["fix: a", "feat!: b"]), Bump::Major);
+}

@@ -8,7 +8,9 @@
 use std::sync::Arc;
 
 use archipel_app::release::{Bump, FIRST_VERSION, Version};
-use archipel_app::{App as Core, ReleaseCandidate, ReleaseOutcome, ReleasePlan, ReleasePreview};
+use archipel_app::{
+    App as Core, ReleaseCandidate, ReleaseOutcome, ReleasePlan, ReleasePreview, release_summary,
+};
 use archipel_model::RepoId;
 use archipel_model::release::BumpRule;
 use archipel_ops::PushState;
@@ -506,43 +508,148 @@ impl ReleaseDialog {
         out.child(Textarea::new(&self.notes)).into_any_element()
     }
 
+    /// Takes up the releases whose push or forge release failed.
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(outcomes) = &self.outcomes else {
+            return;
+        };
+        let todo: Vec<(usize, ReleaseOutcome)> = outcomes
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.can_retry())
+            .map(|(i, o)| (i, o.clone()))
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let core = self.core.clone();
+        let handle = self.core.scheduler().runtime().spawn(async move {
+            let mut done = Vec::new();
+            for (i, o) in todo {
+                done.push((i, core.retry_release(o).await));
+            }
+            done
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |d, cx| {
+                d.busy = false;
+                match result {
+                    Ok(done) => {
+                        if let Some(outcomes) = &mut d.outcomes {
+                            for (i, o) in done {
+                                outcomes[i] = o;
+                            }
+                        }
+                    }
+                    Err(e) => d.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// One block per repo: what was committed, tagged, pushed and
+    /// published, each failed step in its tone.
     fn render_outcomes(
         outcomes: &[ReleaseOutcome],
         cx: &mut Context<Self>,
     ) -> Vec<gpui_kit::AnyElement> {
         outcomes
             .iter()
-            .map(|o| {
-                let (text, tone) = match &o.result {
-                    Err(e) => (format!("{}: {e}", o.name), T::StatusError),
+            .enumerate()
+            .map(|(i, o)| {
+                let line = |text: String, tone: T| {
+                    div()
+                        .pl_4()
+                        .text_color(color(cx, tone))
+                        .child(text)
+                        .into_any_element()
+                };
+                let (head_tone, mut steps): (T, Vec<gpui_kit::AnyElement>) = match &o.result {
+                    Err(e) => (
+                        T::StatusError,
+                        vec![
+                            line(format!("Not released: {e}"), T::StatusError),
+                            line(
+                                "Nothing was changed: fix it, then New release… again".into(),
+                                T::FgMuted,
+                            ),
+                        ],
+                    ),
                     Ok(r) => {
-                        let mut parts = vec![format!("{}: tagged {}", o.name, r.tag)];
-                        match &r.push {
-                            PushState::Local => parts.push("not pushed".into()),
-                            PushState::Pushed(remote) => parts.push(format!("pushed to {remote}")),
-                            PushState::Failed(e) => parts.push(format!("push failed: {e}")),
+                        let mut steps = vec![match r.bump {
+                            Some(oid) => line(
+                                format!("Version bump committed ({})", oid.short(8)),
+                                T::FgDefault,
+                            ),
+                            None => line("No version bump (tag only)".into(), T::FgMuted),
+                        }];
+                        steps.push(line(format!("Tagged {}", r.tag), T::FgDefault));
+                        steps.push(match &r.push {
+                            PushState::Local => line("Not pushed".into(), T::FgMuted),
+                            PushState::Pushed(remote) => {
+                                line(format!("Pushed to {remote}"), T::FgDefault)
+                            }
+                            PushState::Failed(e) => {
+                                line(format!("Push failed: {e}"), T::StatusWarning)
+                            }
+                        });
+                        match (&o.forge, &o.forge_target) {
+                            (Some(Ok(rel)), _) => {
+                                let url = rel.url.clone();
+                                let what = if rel.draft {
+                                    "Draft release created on the forge"
+                                } else {
+                                    "Release published on the forge"
+                                };
+                                steps.push(
+                                    div()
+                                        .pl_4()
+                                        .flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(what)
+                                        .child(button(("rel-open", i), "Open", cx).on_click(
+                                            cx.listener(move |_, _, _, cx| cx.open_url(&url)),
+                                        ))
+                                        .into_any_element(),
+                                );
+                            }
+                            (Some(Err(e)), _) => steps
+                                .push(line(format!("Forge release failed: {e}"), T::StatusWarning)),
+                            (None, Some(_)) => steps.push(line(
+                                "Forge release waits for the push".into(),
+                                T::StatusWarning,
+                            )),
+                            (None, None) => {}
                         }
-                        let mut tone = match r.push {
-                            PushState::Failed(_) => T::StatusWarning,
-                            _ => T::StatusSuccess,
+                        let tone = if o.is_complete() {
+                            T::StatusSuccess
+                        } else {
+                            T::StatusWarning
                         };
-                        match &o.forge {
-                            Some(Ok(rel)) if rel.draft => {
-                                parts.push(format!("draft release {}", rel.url));
-                            }
-                            Some(Ok(rel)) => parts.push(format!("release {}", rel.url)),
-                            Some(Err(e)) => {
-                                parts.push(format!("forge release failed: {e}"));
-                                tone = T::StatusWarning;
-                            }
-                            None => {}
-                        }
-                        (parts.join(" · "), tone)
+                        (tone, steps)
                     }
                 };
+                let head = div()
+                    .flex()
+                    .gap_2()
+                    .child(div().text_color(color(cx, head_tone)).child(o.name.clone()))
+                    .child(div().text_color(color(cx, T::FgMuted)).child(o.tag.clone()))
+                    .into_any_element();
+                steps.insert(0, head);
                 div()
-                    .text_color(color(cx, tone))
-                    .child(text)
+                    .flex()
+                    .flex_col()
+                    .pb_2()
+                    .children(steps)
                     .into_any_element()
             })
             .collect()
@@ -590,6 +697,64 @@ impl ReleaseDialog {
             }
         }
     }
+
+    /// After the release: the summary, a block per repo, Retry and Close.
+    fn render_report(
+        &self,
+        frame: gpui_kit::Stateful<gpui_kit::Div>,
+        outcomes: &[ReleaseOutcome],
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let lines = Self::render_outcomes(outcomes, cx);
+        let summary = release_summary(outcomes);
+        let retry = outcomes.iter().any(ReleaseOutcome::can_retry);
+        let local = outcomes
+            .iter()
+            .any(|o| matches!(&o.result, Ok(r) if !matches!(r.push, PushState::Pushed(_))));
+        frame
+            .child(div().child(summary))
+            .child(
+                div()
+                    .id("rel-result")
+                    .max_h(px(440.0))
+                    .overflow_y_scrollbar()
+                    .children(lines),
+            )
+            .children(local.then(|| {
+                div()
+                    .text_color(color(cx, T::FgMuted))
+                    .child("A release not pushed can be undone from the operations drawer.")
+            }))
+            .children(
+                self.error
+                    .clone()
+                    .map(|e| div().text_color(color(cx, T::StatusError)).child(e)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .when(retry, |d| {
+                        d.child(
+                            button(
+                                "rel-retry",
+                                if self.busy {
+                                    "Retrying…"
+                                } else {
+                                    "Retry failed steps"
+                                },
+                                cx,
+                            )
+                            .on_click(cx.listener(|d, _, window, cx| d.retry(window, cx))),
+                        )
+                    })
+                    .child(
+                        primary_button("rel-close", "Close", cx)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ReleaseEvent::Closed))),
+                    ),
+            )
+    }
 }
 
 impl Render for ReleaseDialog {
@@ -604,27 +769,7 @@ impl Render for ReleaseDialog {
                 }
             }));
         if let Some(outcomes) = &self.outcomes {
-            let lines = Self::render_outcomes(outcomes, cx);
-            return frame
-                .child(section("RESULT", cx))
-                .child(
-                    div()
-                        .id("rel-result")
-                        .max_h(px(400.0))
-                        .overflow_y_scrollbar()
-                        .children(lines),
-                )
-                .child(
-                    div()
-                        .text_color(color(cx, T::FgMuted))
-                        .child("Undo the release from the operations drawer while it is local."),
-                )
-                .child(
-                    div().flex().justify_end().child(
-                        primary_button("rel-close", "Close", cx)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ReleaseEvent::Closed))),
-                    ),
-                );
+            return self.render_report(frame, outcomes, cx);
         }
         let body = self.render_body(cx);
         let count = match &self.rows {
