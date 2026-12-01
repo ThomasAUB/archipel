@@ -380,7 +380,7 @@ pub fn lint(message: &str, types: &[String]) -> Vec<Lint> {
 }
 
 /// Subjects git writes itself, left out when judging the convention.
-fn is_generated(subject: &str) -> bool {
+pub(crate) fn is_generated(subject: &str) -> bool {
     ["Merge ", "Revert \"", "fixup! ", "squash! ", "amend! "]
         .iter()
         .any(|p| subject.starts_with(p))

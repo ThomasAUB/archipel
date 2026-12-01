@@ -40,6 +40,7 @@ pub mod fuzzy;
 pub mod groups;
 pub mod keymap;
 pub mod message;
+pub mod release;
 pub mod settings;
 pub mod terminal;
 
