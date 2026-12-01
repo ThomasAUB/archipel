@@ -371,6 +371,31 @@ impl BatchOps {
         .await
     }
 
+    /// Releases every repo of `requests` as one batch (issue #142): the
+    /// bump commit, tag and push of each, in parallel across repos. Undoing
+    /// the batch takes back every bump commit and tag still local.
+    pub async fn release_all(
+        &self,
+        targets: &[BatchTarget],
+        requests: HashMap<RepoId, crate::release::ReleaseRequest>,
+    ) -> BatchReport<crate::release::Released> {
+        let batch = Some(self.new_batch_id());
+        let class = if requests.values().any(|r| r.push) {
+            OpClass::Network
+        } else {
+            OpClass::Write
+        };
+        let requests = Arc::new(requests);
+        self.run(targets, class, "Release", move |a, t, ctx| {
+            let Some(request) = requests.get(&t.id) else {
+                return Ok(Outcome::Skipped("nothing to release".into()));
+            };
+            a.release(&t.path, request, ctx, ctx.cancel(), batch)
+                .map(Outcome::Done)
+        })
+        .await
+    }
+
     /// Creates a tag on every repo.
     pub async fn create_tag_all(
         &self,

@@ -540,5 +540,26 @@ pub fn commit_message(settings: &ProjectSettings, version: &Version) -> String {
         .replace(VERSION_PLACEHOLDER, &version.to_string())
 }
 
+/// What releasing a repo does: the bump `edits` committed with the
+/// project's message, then the annotated tag `tag` carrying the release
+/// `notes`, pushed when `push`.
+#[must_use]
+pub fn release_request(
+    settings: &ProjectSettings,
+    version: &Version,
+    tag: String,
+    notes: String,
+    edits: Vec<archipel_ops::FileEdit>,
+    push: bool,
+) -> archipel_ops::ReleaseRequest {
+    archipel_ops::ReleaseRequest {
+        edits,
+        commit_message: commit_message(settings, version),
+        tag,
+        tag_message: notes,
+        push,
+    }
+}
+
 #[cfg(test)]
 mod tests;

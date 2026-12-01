@@ -377,3 +377,39 @@ fn bounded_versions_and_globs() {
         ["name = \"bar\"", "name = \"foo-*\""]
     );
 }
+
+#[test]
+fn bump_edits_change_each_file_once() {
+    let rule = |file: &str, pattern: &str| BumpRule {
+        file: file.into(),
+        kind: BumpKind::Line,
+        pattern: pattern.into(),
+        anchors: Vec::new(),
+    };
+    let rules = [
+        rule("Cargo.toml", "version = \"{version}\""),
+        rule("Cargo.toml", "# v{version}"),
+        rule("done.txt", "{version}"),
+        rule("gone.txt", "{version}"),
+        rule("bin.dat", "{version}"),
+    ];
+    let (old, new) = (v("1.2.3"), v("1.3.0"));
+    let edits = bump_edits(&rules, &cx(&old, &new), |file| match file {
+        "Cargo.toml" => Some(b"# v1.2.3\r\nversion = \"1.2.3\"\r\n".to_vec()),
+        "done.txt" => Some(b"1.3.0\n".to_vec()),
+        "bin.dat" => Some(vec![0xff, 0xfe]),
+        _ => None,
+    });
+    assert_eq!(edits.edits.len(), 1);
+    assert_eq!(edits.edits[0].path, "Cargo.toml");
+    assert_eq!(
+        String::from_utf8(edits.edits[0].contents.clone()).unwrap(),
+        "# v1.3.0\r\nversion = \"1.3.0\"\r\n"
+    );
+    assert_eq!(
+        edits.edits[0].expected,
+        b"# v1.2.3\r\nversion = \"1.2.3\"\r\n"
+    );
+    assert_eq!(edits.unchanged, ["done.txt"]);
+    assert_eq!(edits.unreadable, ["gone.txt", "bin.dat"]);
+}

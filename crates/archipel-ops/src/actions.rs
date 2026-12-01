@@ -212,7 +212,7 @@ fn with_ignore_line(existing: &[u8], pattern: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn tag_ref(name: &str) -> String {
+pub(crate) fn tag_ref(name: &str) -> String {
     format!("refs/tags/{name}")
 }
 
