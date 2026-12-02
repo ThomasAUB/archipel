@@ -246,6 +246,9 @@ pub struct RepoView {
     /// Whether the mouse is over the open submenu, which is outside the
     /// menu's bounds: a click there must not close the menu.
     menu_sub_hovered: bool,
+    /// Whether the commit of the open right-click menu is in the current
+    /// branch's history, when known.
+    menu_in_head: Option<bool>,
     /// Shown while a destructive menu action waits for confirmation.
     confirm: Option<Confirm>,
     /// The squash dialog, once the range is checked.
@@ -350,6 +353,7 @@ impl RepoView {
             menu: None,
             menu_open_group: None,
             menu_sub_hovered: false,
+            menu_in_head: None,
             confirm: None,
             squash: None,
             rebase: None,
