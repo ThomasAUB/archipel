@@ -169,6 +169,28 @@ enum MenuEntry {
 /// of them, into a submenu named after the word.
 const GROUPS: [&str; 4] = ["New", "Squash", "Reset", "Rebase"];
 
+/// `entries` without the plain rebases when the commit of the menu is in
+/// the current branch's history (`in_head`): rebasing onto it would do
+/// nothing, only the interactive rebase makes sense there. Kept when that
+/// is not known yet.
+fn without_noop_rebases(entries: Vec<MenuEntry>, in_head: Option<bool>) -> Vec<MenuEntry> {
+    if in_head != Some(true) {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|e| {
+            !matches!(
+                e,
+                MenuEntry::Item {
+                    action: MenuAction::Rebase(_),
+                    ..
+                }
+            )
+        })
+        .collect()
+}
+
 /// `entries` with the entries starting with each word of [`GROUPS`]
 /// gathered in a submenu where the first of them was, when there are
 /// several; a lone one stays as it is.
@@ -301,8 +323,13 @@ fn commit_entries(oid: Oid, refs: &[RefTip], current: Option<&str>) -> Vec<MenuE
             format!("Squash from here to {onto}…"),
             A::Squash(SquashRange::UpToHead(oid)),
         ));
-        // Onto a commit, a plain rebase is seldom what is meant: only the
-        // interactive one is offered.
+        // The plain rebase is left out of the menu when the commit is in
+        // the current branch's history, where it would do nothing
+        // (`without_noop_rebases`).
+        out.push(item(
+            format!("Rebase {onto} onto this commit"),
+            A::Rebase(oid.to_hex()),
+        ));
         out.push(item(
             format!("Rebase {onto} onto this commit (interactive)…"),
             A::InteractiveRebase(oid.to_hex()),
@@ -366,7 +393,21 @@ fn badge_entries(
     };
     // The badge's ref is deleted from its own section.
     let others: Vec<RefTip> = refs.iter().filter(|r| *r != tip).cloned().collect();
-    let commit = commit_entries(oid, &others, current);
+    // The badge's rebases onto its branch stand for the commit's.
+    let rebases_onto_branch = matches!(tip.kind, RefKind::LocalBranch | RefKind::RemoteBranch);
+    let commit: Vec<MenuEntry> = commit_entries(oid, &others, current)
+        .into_iter()
+        .filter(|e| {
+            !(rebases_onto_branch
+                && matches!(
+                    e,
+                    MenuEntry::Item {
+                        action: MenuAction::Rebase(_) | MenuAction::InteractiveRebase(_),
+                        ..
+                    }
+                ))
+        })
+        .collect();
     let in_commit = |e: &MenuEntry| match e {
         MenuEntry::Item { action, .. } => commit.iter().any(|c| match c {
             MenuEntry::Item { action: a, .. } => a == action,
@@ -757,6 +798,24 @@ pub(super) fn is_not_merged(e: &OpError) -> bool {
 }
 
 impl RepoView {
+    /// Whether commit `oid`, the selected one, is `HEAD` or one of its
+    /// ancestors, read from the graph; `None` when not known (another
+    /// commit, `HEAD` not found yet, the graph still loading).
+    fn in_head_history(&self, oid: Oid) -> Option<bool> {
+        let (row, _) = self
+            .selected
+            .and_then(super::Selected::placed)
+            .filter(|(_, o)| *o == oid)?;
+        let head = self.head_link.as_ref()?.row;
+        if row < head {
+            // Newer than HEAD: never one of its ancestors.
+            return Some(false);
+        }
+        let graph = self.graph.as_ref()?;
+        let reached = super::lock(graph).reachable_rows(head, row).ok()??;
+        Some(reached.last() == Some(&row))
+    }
+
     /// Opens the right-click menu on `target` at `position`.
     pub(super) fn open_menu(
         &mut self,
@@ -764,6 +823,10 @@ impl RepoView {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.menu_in_head = match &target {
+            MenuTarget::Commit { oid, .. } => self.in_head_history(*oid),
+            _ => None,
+        };
         self.menu = Some((target, position));
         self.menu_open_group = None;
         self.menu_sub_hovered = false;
@@ -820,7 +883,9 @@ impl RepoView {
                 });
             }
             MenuAction::Rebase(onto) => {
-                self.run(format!("Rebase onto {onto}"), cx, move |a, p, _| {
+                let shown =
+                    Oid::from_hex(&onto).map_or_else(|_| onto.clone(), |o| o.short(SHORT_OID));
+                self.run(format!("Rebase onto {shown}"), cx, move |a, p, _| {
                     a.rebase(p, &onto)
                 });
             }
@@ -949,6 +1014,7 @@ impl RepoView {
         let (target, position) = self.menu.as_ref()?;
         let position = *position;
         let entries = menu_entries(target, self.current_branch(), |b| self.local(b));
+        let entries = without_noop_rebases(entries, self.menu_in_head);
         let entries = with_worktrees(
             target,
             entries,
@@ -1358,9 +1424,9 @@ mod tests {
     }
 
     #[test]
-    fn commit_menu_rebases_interactively_onto_it_except_on_head() {
+    fn commit_menu_rebases_onto_it_plainly_only_off_the_branch_history() {
         let oid = Oid::from_bytes(&[6; 20]).unwrap();
-        let rebases = |refs: Vec<RefTip>| -> usize {
+        let rebases = |refs: Vec<RefTip>, in_head: Option<bool>| {
             let entries = menu_entries(
                 &MenuTarget::Commit {
                     oid,
@@ -1370,22 +1436,35 @@ mod tests {
                 Some("main"),
                 |_| Some(LocalCounterpart::default()),
             );
+            let entries = without_noop_rebases(entries, in_head);
             actions(&entries)
                 .into_iter()
-                .filter(|a| match a {
-                    MenuAction::Rebase(_) => panic!("a plain rebase onto a commit"),
-                    MenuAction::InteractiveRebase(onto) => *onto == oid.to_hex(),
-                    _ => false,
-                })
-                .count()
+                .filter(|a| matches!(a, MenuAction::Rebase(_) | MenuAction::InteractiveRebase(_)))
+                .cloned()
+                .collect::<Vec<_>>()
         };
-        assert_eq!(rebases(Vec::new()), 1);
+        let both = vec![
+            MenuAction::Rebase(oid.to_hex()),
+            MenuAction::InteractiveRebase(oid.to_hex()),
+        ];
+        // Off the current branch's history (or not known yet): both.
+        assert_eq!(rebases(Vec::new(), Some(false)), both);
+        assert_eq!(rebases(Vec::new(), None), both);
+        // In it: a plain rebase would do nothing.
         assert_eq!(
-            rebases(vec![
-                tip("HEAD", RefKind::Head),
-                tip("main", RefKind::LocalBranch)
-            ]),
-            0
+            rebases(Vec::new(), Some(true)),
+            [MenuAction::InteractiveRebase(oid.to_hex())]
+        );
+        // On HEAD itself: none.
+        assert!(
+            rebases(
+                vec![
+                    tip("HEAD", RefKind::Head),
+                    tip("main", RefKind::LocalBranch)
+                ],
+                Some(true)
+            )
+            .is_empty()
         );
     }
 
