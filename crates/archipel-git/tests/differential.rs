@@ -380,3 +380,46 @@ fn tags_carry_when_they_were_made() {
         assert_eq!(time("v10"), 3_000, "{tags:?}");
     }
 }
+
+#[test]
+fn range_commits_are_what_the_range_diff_holds() {
+    use archipel_model::ports::DiffReader;
+
+    let repo = archipel_fixtures::TestRepo::new().unwrap();
+    let dir = repo.path();
+    let path = RepoPath::new(dir);
+    let cli = GitCli::default();
+    let mut at = 1_000;
+    let mut commit = |text: &str| {
+        repo.write(&format!("{text}.txt"), text).unwrap();
+        git_at(dir, at, &["add", "-A"]);
+        git_at(dir, at, &["commit", "-q", "-m", text]);
+        at += 1_000;
+        cli.resolve(&path, "HEAD").unwrap().unwrap()
+    };
+    let zero = commit("zero");
+    let one = commit("one");
+    let two = commit("two");
+    let three = commit("three");
+    git_at(dir, 9_000, &["checkout", "-q", "-b", "side", "HEAD~2"]);
+    let s1 = commit("s1");
+    let s2 = commit("s2");
+    let sorted = |mut v: Vec<archipel_model::Oid>| {
+        v.sort_unstable();
+        v
+    };
+    let range = |oldest, newest| {
+        let (applied, undone) = cli.range_commits(&path, oldest, newest).unwrap();
+        (sorted(applied), sorted(undone))
+    };
+
+    // One line: the commits from the oldest to the newest.
+    assert_eq!(range(one, two), (sorted(vec![one, two]), vec![]));
+    // From a root commit: everything up to the newest.
+    assert_eq!(range(zero, one), (sorted(vec![zero, one]), vec![]));
+    // Two lines: from `three`'s parent (`two`) to `s2` applies the side
+    // branch and takes `two` back; `three` itself is in neither tree.
+    assert_eq!(range(three, s2), (sorted(vec![s1, s2]), vec![two]));
+    // From `two`'s parent, on the side branch's line: nothing taken back.
+    assert_eq!(range(two, s2), (sorted(vec![s1, s2]), vec![]));
+}

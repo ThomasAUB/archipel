@@ -276,6 +276,20 @@ pub trait DiffReader: Send + Sync {
         oldest: Oid,
         newest: Oid,
     ) -> Result<Vec<FileDiff>, GitError>;
+    /// The commits whose changes [`range_diff`](Self::range_diff) of
+    /// `oldest` and `newest` holds: `(applied, undone)`, the commits
+    /// `newest` reaches and the first parent of `oldest` does not, then the
+    /// other way round (when they are on different lines, the diff takes
+    /// those back). The default finds none.
+    fn range_commits(
+        &self,
+        repo: &RepoPath,
+        oldest: Oid,
+        newest: Oid,
+    ) -> Result<(Vec<Oid>, Vec<Oid>), GitError> {
+        let _ = (repo, oldest, newest);
+        Ok((Vec::new(), Vec::new()))
+    }
     /// Working copy diff, optionally limited to one path.
     fn worktree_diff(
         &self,

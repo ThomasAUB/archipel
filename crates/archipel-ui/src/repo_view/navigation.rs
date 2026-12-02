@@ -15,7 +15,7 @@ use crate::widgets::{ListMove, SHORT_OID, unmodified};
 use crate::working_copy;
 
 use super::details::file_title;
-use super::{Item, OpenDiff, RepoView, Selected, SharedView, lock};
+use super::{CompareCommits, Item, OpenDiff, RepoView, Selected, SharedView, lock};
 
 impl RepoView {
     /// Opens file `file` of the selected commit's or stash's diff in place
@@ -173,6 +173,21 @@ impl RepoView {
         Some((older, newer))
     }
 
+    /// Whether the diff of the multi-selection holds the changes of
+    /// commit `oid`: `Some(true)` when it applies them, `Some(false)` when
+    /// it takes them back.
+    pub(super) fn in_compare(&self, oid: Oid) -> Option<bool> {
+        let commits = self
+            .compare_commits
+            .as_ref()
+            .filter(|c| Some(c.pair) == self.compared())?;
+        if commits.applied.contains(&oid) {
+            Some(true)
+        } else {
+            commits.undone.contains(&oid).then_some(false)
+        }
+    }
+
     /// The diff whose files the details pane lists: between the ends of
     /// the multi-selection, else of the selected commit or stash.
     pub(super) fn listed_doc(&self) -> Option<&Arc<DiffDoc>> {
@@ -200,12 +215,21 @@ impl RepoView {
             return;
         }
         self.compare = None;
+        self.compare_commits = None;
         let diffs = self.core.diff_reader();
         let path = self.path.clone();
         let task = cx.background_spawn(async move {
-            diffs
+            let doc = diffs
                 .range_diff(&path, older, newer)
-                .map(|d| Arc::new(DiffDoc::new(d).with_revs(Some(Revs::span(older, newer)))))
+                .map(|d| Arc::new(DiffDoc::new(d).with_revs(Some(Revs::span(older, newer)))))?;
+            // Only the graph's marks miss them: not worth an error.
+            let (applied, undone) = diffs.range_commits(&path, older, newer).unwrap_or_default();
+            let commits = CompareCommits {
+                pair: (older, newer),
+                applied: applied.into_iter().collect(),
+                undone: undone.into_iter().collect(),
+            };
+            Ok::<_, archipel_model::GitError>((doc, Arc::new(commits)))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -214,7 +238,10 @@ impl RepoView {
                     return; // the selection changed meanwhile
                 }
                 match result {
-                    Ok(d) => v.compare = Some((older, newer, d)),
+                    Ok((d, commits)) => {
+                        v.compare = Some((older, newer, d));
+                        v.compare_commits = Some(commits);
+                    }
                     Err(e) => v.status = Some(e.to_string()),
                 }
                 cx.notify();

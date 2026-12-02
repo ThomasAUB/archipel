@@ -281,6 +281,9 @@ impl RepoView {
         let meta = self.meta.get(&row.row).cloned();
         let selected =
             self.selected.is_some_and(|s| s.is_row(row.row)) || self.multi.contains_key(&row.row);
+        let compared = self
+            .in_compare(row.oid)
+            .map(|applied| compare_mark(applied, cx));
         // Same width on every row so the text columns line up.
         let width = px(lane_x(self.lane_count()));
         // Before the lanes, which keep `cx` borrowed.
@@ -418,6 +421,8 @@ impl RepoView {
                             .bg(color(cx, T::Accent)),
                     )
             })
+            // In the diff of the multi-selection.
+            .children(compared)
             .on_click(cx.listener(move |v, e: &ClickEvent, window, cx| {
                 v.focus.focus(window, cx);
                 let m = e.modifiers();
@@ -578,6 +583,28 @@ impl RepoView {
             }))
             .into_any_element()
     }
+}
+
+/// Width of the mark on the right edge of a commit the multi-selection's
+/// diff covers.
+const COMPARE_MARK_WIDTH: f32 = 4.0;
+
+/// The mark on the right edge of a commit whose changes the diff of the
+/// multi-selection holds: solid when it applies them, faint when it takes
+/// them back.
+pub(super) fn compare_mark(applied: bool, cx: &App) -> gpui_kit::Div {
+    let accent = color(cx, T::Accent);
+    div()
+        .absolute()
+        .right_0()
+        .top_0()
+        .h_full()
+        .w(px(COMPARE_MARK_WIDTH))
+        .bg(if applied {
+            accent
+        } else {
+            accent.opacity(0.35)
+        })
 }
 
 /// Time `t` as shown in date column `column`: relative, or exact.
