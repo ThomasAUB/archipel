@@ -10,7 +10,7 @@ use std::sync::Arc;
 use archipel_cache::{CacheRegistry, SharedLru};
 use archipel_model::history::{CommitMeta, WalkOrder};
 use archipel_model::ports::{HistoryReader, RefReader};
-use archipel_model::refs::{RefKind, RefTip};
+use archipel_model::refs::{BranchFilter, RefKind, RefTip};
 use archipel_model::settings::Settings;
 use archipel_model::{CancelToken, Oid, ProgressSink, RepoPath};
 
@@ -49,6 +49,9 @@ pub struct GraphOptions {
     /// Also walk from the commits only `HEAD`'s reflog reaches
     /// ([`RefReader::reflog_tips`](archipel_model::ports::RefReader::reflog_tips)).
     pub show_reflog: bool,
+    /// The branches muted, or the solo one: the walk starts from the
+    /// refs this leaves ([`BranchFilter::walked`]).
+    pub branch_filter: BranchFilter,
 }
 
 impl GraphOptions {
@@ -70,6 +73,7 @@ impl GraphOptions {
             search_chunk_rows: Self::DEFAULT_SEARCH_CHUNK_ROWS,
             stream_rows: Self::DEFAULT_STREAM_ROWS,
             show_reflog: false,
+            branch_filter: BranchFilter::default(),
         }
     }
 
@@ -418,8 +422,9 @@ impl HistoryView {
         let open = self.loaded.as_ref().ok_or(GraphError::NotOpen)?;
         open.wait_ready(progress)?;
         let tips = self.tips(&open.repo.clone())?;
+        let walked = self.options.branch_filter.walked(&tips);
         let loaded = self.loaded.as_mut().ok_or(GraphError::NotOpen)?;
-        let key = topology::topology_key(&loaded.repo, self.options.walk_order, &tips);
+        let key = topology::topology_key(&loaded.repo, self.options.walk_order, &walked);
         if key == loaded.key {
             if tips == loaded.tips {
                 return Ok(RefreshOutcome::Unchanged);
@@ -699,14 +704,24 @@ impl HistoryView {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<(Loaded, CacheStatus), GraphError> {
-        let key = topology::topology_key(repo, self.options.walk_order, &tips);
+        // Badges for every ref; the walk from those the branch filter leaves.
+        let walked = self.options.branch_filter.walked(&tips);
+        let key = topology::topology_key(repo, self.options.walk_order, &walked);
         // The walk starts from the refs itself; the reflog's lost commits
-        // are added to them.
+        // are added to them. With branches muted or solo, from the commits
+        // of the refs walked only.
         let extra: Vec<Oid> = tips
             .iter()
             .filter(|t| t.kind == RefKind::Reflog)
             .map(|t| t.target)
             .collect();
+        let starts = (!self.options.branch_filter.is_empty()).then(|| {
+            walked
+                .iter()
+                .filter(|t| t.kind != RefKind::Stash)
+                .map(|t| t.target)
+                .collect::<Vec<Oid>>()
+        });
         let path = self.cache_path(repo);
         let interval = self.options.interval();
         let assemble = move |topo| Loaded {
@@ -748,6 +763,7 @@ impl HistoryView {
             repo: repo.clone(),
             order: self.options.walk_order,
             extra,
+            starts,
             key,
             checkpoint_interval: interval,
             head_rows: u32::try_from(self.options.stream_rows.max(1)).unwrap_or(u32::MAX),

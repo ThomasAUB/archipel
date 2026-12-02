@@ -474,3 +474,37 @@ fn reflog_tips_are_the_lost_lines_of_history() {
         ]
     );
 }
+
+#[test]
+fn a_walk_from_given_commits_agrees_and_stays_in_their_history() {
+    let repo = archipel_fixtures::TestRepo::new().unwrap();
+    let path = RepoPath::new(repo.path());
+    repo.write("a.txt", "one").unwrap();
+    repo.commit_all("one").unwrap();
+    repo.git(&["checkout", "-q", "-b", "side"]).unwrap();
+    repo.write("s.txt", "side").unwrap();
+    let side = archipel_model::Oid::from_hex(&repo.commit_all("side").unwrap()).unwrap();
+    repo.git(&["checkout", "-q", "-"]).unwrap();
+    repo.write("a.txt", "two").unwrap();
+    let two = archipel_model::Oid::from_hex(&repo.commit_all("two").unwrap()).unwrap();
+    let from = |reader: &dyn HistoryReader| {
+        let mut oids = Vec::new();
+        reader
+            .walk_topology_from(
+                &path,
+                WalkOrder::Topological,
+                &[side],
+                &mut |n| {
+                    oids.push(n.oid);
+                    ControlFlow::Continue(())
+                },
+                &CancelToken::new(),
+            )
+            .unwrap();
+        oids
+    };
+    let (a, b) = (from(&GitCli::default()), from(&GixReader::default()));
+    assert_eq!(a, b);
+    assert_eq!(a.first(), Some(&side));
+    assert!(!a.contains(&two));
+}

@@ -458,3 +458,46 @@ fn the_reflog_adds_its_lost_commits_to_the_graph() {
         .collect();
     assert_eq!(lost, ["HEAD@{1}"]);
 }
+
+#[test]
+fn muted_branches_leave_the_graph_and_a_solo_one_is_alone() {
+    use archipel_model::refs::BranchFilter;
+
+    let repo = archipel_fixtures::TestRepo::new().unwrap();
+    let path = RepoPath::new(repo.path());
+    let commit = |file: &str, message: &str| {
+        repo.write(file, message).unwrap();
+        repo.commit_all(message).unwrap()
+    };
+    commit("a.txt", "one");
+    repo.git(&["checkout", "-q", "-b", "side"]).unwrap();
+    commit("s.txt", "side one");
+    commit("s.txt", "side two");
+    repo.git(&["checkout", "-q", "-"]).unwrap();
+    commit("a.txt", "two");
+    let caches = Arc::new(CacheRegistry::new());
+    // One cache directory: each filter must rebuild, not reuse, the cache.
+    let cache = tempfile::tempdir().unwrap();
+    let subjects = |filter: BranchFilter| {
+        let mut v = view(
+            cache.path(),
+            &caches,
+            GraphOptions {
+                branch_filter: filter,
+                ..GraphOptions::default()
+            },
+        );
+        open(&mut v, &path);
+        v.row_count()
+    };
+    // The initial commit of the fixture, `one`, `two`, `side one`, `side two`.
+    let all = subjects(BranchFilter::default());
+    let mut muted = BranchFilter::default();
+    muted.toggle_mute("side");
+    assert_eq!(subjects(muted), all - 2);
+    let mut solo = BranchFilter::default();
+    solo.toggle_solo("side");
+    // `two` (on the checked-out branch) is left out too.
+    assert_eq!(subjects(solo), all - 1);
+    assert_eq!(subjects(BranchFilter::default()), all);
+}

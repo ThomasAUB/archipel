@@ -373,6 +373,31 @@ impl HistoryReader for FakeGit {
         }
         Ok(())
     }
+    fn walk_topology_from(
+        &self,
+        repo: &RepoPath,
+        _order: WalkOrder,
+        starts: &[Oid],
+        sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
+        cancel: &CancelToken,
+    ) -> Result<(), GitError> {
+        let nodes = self.read(repo, "walk_topology", |r| {
+            r.history.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()
+        })?;
+        // Children come before their parents: one pass reaches them all.
+        let mut reached: std::collections::HashSet<Oid> = starts.iter().copied().collect();
+        for node in nodes {
+            cancel.check()?;
+            if !reached.contains(&node.oid) {
+                continue;
+            }
+            reached.extend(node.parents.iter().copied());
+            if sink(node).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
     fn commit_meta(&self, repo: &RepoPath, oids: &[Oid]) -> Result<Vec<CommitMeta>, GitError> {
         self.read(repo, "commit_meta", |r| {
             oids.iter()

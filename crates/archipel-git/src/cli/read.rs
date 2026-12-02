@@ -408,6 +408,41 @@ impl HistoryReader for GitCli {
         })
     }
 
+    fn walk_topology_from(
+        &self,
+        repo: &RepoPath,
+        order: WalkOrder,
+        starts: &[Oid],
+        sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
+        cancel: &CancelToken,
+    ) -> Result<(), GitError> {
+        if starts.is_empty() {
+            return Ok(());
+        }
+        let order = match order {
+            WalkOrder::Topological => "--topo-order",
+            WalkOrder::Date => "--date-order",
+        };
+        let starts: Vec<String> = starts.iter().map(ToString::to_string).collect();
+        let mut args = vec!["rev-list", "--parents", order];
+        args.extend(starts.iter().map(String::as_str));
+        let cmd = Cmd::new(repo.as_path(), CmdKind::Read, &args).cancel(cancel);
+        self.runner.stream(cmd, b'\n', &mut |line| {
+            let text = std::str::from_utf8(line).map_err(|e| GitError::Backend(e.to_string()))?;
+            let mut ids = text.split(' ').filter(|s| !s.is_empty());
+            let Some(first) = ids.next() else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            let node = TopologyNode {
+                oid: oid(first, "git rev-list")?,
+                parents: ids
+                    .map(|p| oid(p, "git rev-list"))
+                    .collect::<Result<_, _>>()?,
+            };
+            Ok(sink(node))
+        })
+    }
+
     fn commit_meta(&self, repo: &RepoPath, oids: &[Oid]) -> Result<Vec<CommitMeta>, GitError> {
         if oids.is_empty() {
             return Ok(Vec::new());

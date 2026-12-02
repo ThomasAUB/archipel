@@ -112,6 +112,9 @@ pub(crate) struct BuildJob {
     pub(crate) order: WalkOrder,
     /// Commits the walk also starts from (the reflog's lost ones).
     pub(crate) extra: Vec<Oid>,
+    /// The only commits the walk starts from, when branches are muted or
+    /// solo.
+    pub(crate) starts: Option<Vec<Oid>>,
     pub(crate) key: u64,
     pub(crate) checkpoint_interval: u32,
     pub(crate) head_rows: u32,
@@ -182,6 +185,7 @@ impl Stream {
             repo: &job.repo,
             order: job.order,
             extra: &job.extra,
+            starts: job.starts.as_deref(),
             key: job.key,
         };
         topology::build(&spec, &relay, &self.abort, &mut |row, node| {

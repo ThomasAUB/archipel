@@ -437,6 +437,9 @@ pub(crate) struct BuildSpec<'a> {
     pub(crate) order: WalkOrder,
     /// Commits the walk also starts from, besides the refs.
     pub(crate) extra: &'a [Oid],
+    /// The only commits the walk starts from, refs ignored (branches muted
+    /// or solo).
+    pub(crate) starts: Option<&'a [Oid]>,
     pub(crate) key: u64,
 }
 
@@ -491,31 +494,33 @@ fn build_into(
         .write_all(&[0u8; 64])
         .map_err(|e| GraphError::io(tmp, e))?;
     let mut failure = None;
-    spec.history.walk_topology_with(
-        spec.repo,
-        spec.order,
-        spec.extra,
-        &mut |node| {
-            if let Err(e) = builder.push(&node) {
-                failure = Some(e);
+    let mut sink = |node: TopologyNode| {
+        if let Err(e) = builder.push(&node) {
+            failure = Some(e);
+            return ControlFlow::Break(());
+        }
+        observe(builder.rows - 1, &node);
+        if builder.rows.is_multiple_of(PROGRESS_EVERY_ROWS) {
+            if cancel.is_cancelled() {
+                failure = Some(GitError::Cancelled.into());
                 return ControlFlow::Break(());
             }
-            observe(builder.rows - 1, &node);
-            if builder.rows.is_multiple_of(PROGRESS_EVERY_ROWS) {
-                if cancel.is_cancelled() {
-                    failure = Some(GitError::Cancelled.into());
-                    return ControlFlow::Break(());
-                }
-                progress.report(Progress {
-                    phase: "Reading history".into(),
-                    current: u64::from(builder.rows),
-                    total: None,
-                });
-            }
-            ControlFlow::Continue(())
-        },
-        cancel,
-    )?;
+            progress.report(Progress {
+                phase: "Reading history".into(),
+                current: u64::from(builder.rows),
+                total: None,
+            });
+        }
+        ControlFlow::Continue(())
+    };
+    match spec.starts {
+        Some(starts) => spec
+            .history
+            .walk_topology_from(spec.repo, spec.order, starts, &mut sink, cancel),
+        None => spec
+            .history
+            .walk_topology_with(spec.repo, spec.order, spec.extra, &mut sink, cancel),
+    }?;
     if let Some(e) = failure {
         return Err(e);
     }

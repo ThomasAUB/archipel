@@ -140,6 +140,19 @@ pub trait HistoryReader: Send + Sync {
         let _ = extra;
         self.walk_topology(repo, order, sink, cancel)
     }
+    /// The topology reachable from `starts` only (a graph whose branches
+    /// are muted or solo), children before parents. The default walks from
+    /// every ref as well.
+    fn walk_topology_from(
+        &self,
+        repo: &RepoPath,
+        order: WalkOrder,
+        starts: &[Oid],
+        sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
+        cancel: &CancelToken,
+    ) -> Result<(), GitError> {
+        self.walk_topology_with(repo, order, starts, sink, cancel)
+    }
     /// Loads display metadata for the given commits (in the same order).
     fn commit_meta(&self, repo: &RepoPath, oids: &[Oid]) -> Result<Vec<CommitMeta>, GitError>;
     /// Full message of a commit, trailing newlines trimmed.

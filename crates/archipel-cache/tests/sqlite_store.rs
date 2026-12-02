@@ -79,6 +79,13 @@ fn ui_state() -> UiState {
         show_hidden: true,
         show_dependency_tree: true,
         show_reflog: true,
+        branch_filters: vec![(
+            RepoId(11),
+            archipel_model::refs::BranchFilter {
+                muted: vec!["feat".into()],
+                solo: None,
+            },
+        )],
         collapsed_nodes: vec!["k".into()],
         collapsed_categories: vec!["libs".into()],
         collapsed_ref_sections: vec!["TAGS".into()],

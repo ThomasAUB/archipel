@@ -96,6 +96,10 @@ pub(super) enum MenuAction {
         remote: String,
     },
     DeleteTag(String),
+    /// Mutes the branch in the graph, or shows it again.
+    MuteBranch(String),
+    /// Shows only the branch in the graph, or every branch again.
+    SoloBranch(String),
     /// A tag deleted on the remote it is pushed to; the local one stays.
     DeleteRemoteTag(String),
     PushTag(String),
@@ -202,6 +206,40 @@ fn without_noop_rebases(entries: Vec<MenuEntry>, in_head: Option<bool>) -> Vec<M
             )
         })
         .collect()
+}
+
+/// `entries` of the menu of branch `tip` (`current` when checked out) with
+/// Mute and Solo, as `filter` has them, before its last group (the copy
+/// entries).
+fn with_filter_entries(
+    mut entries: Vec<MenuEntry>,
+    tip: &RefTip,
+    current: bool,
+    filter: &archipel_model::refs::BranchFilter,
+) -> Vec<MenuEntry> {
+    use MenuAction as A;
+    if !super::refs_panel::is_branch(tip) {
+        return entries;
+    }
+    let name = &tip.name;
+    let mut added = vec![MenuEntry::Separator];
+    // HEAD shows the checked-out branch: it cannot be muted.
+    if filter.is_muted(name) {
+        added.push(item(format!("Unmute {name}"), A::MuteBranch(name.clone())));
+    } else if !current {
+        added.push(item(format!("Mute {name}"), A::MuteBranch(name.clone())));
+    }
+    added.push(if filter.is_solo(name) {
+        item(format!("Unsolo {name}"), A::SoloBranch(name.clone()))
+    } else {
+        item(format!("Solo {name}"), A::SoloBranch(name.clone()))
+    });
+    let at = entries
+        .iter()
+        .rposition(|e| matches!(e, MenuEntry::Separator))
+        .unwrap_or(entries.len());
+    entries.splice(at..at, added);
+    entries
 }
 
 /// `entries` with the entries starting with each word of [`GROUPS`]
@@ -985,6 +1023,8 @@ impl RepoView {
                     },
                 );
             }
+            MenuAction::MuteBranch(name) => self.toggle_branch_filter(&name, false, cx),
+            MenuAction::SoloBranch(name) => self.toggle_branch_filter(&name, true, cx),
             MenuAction::DeleteTag(name) => {
                 self.run(format!("Delete tag {name}"), cx, move |a, p, _| {
                     a.delete_tag(p, &name)
@@ -1079,6 +1119,16 @@ impl RepoView {
         let position = *position;
         let entries = menu_entries(target, self.current_branch(), |b| self.local(b));
         let entries = without_noop_rebases(entries, self.menu_in_head);
+        let entries = match target {
+            MenuTarget::Ref(tip)
+            | MenuTarget::Commit {
+                focus: Some(tip), ..
+            } => {
+                let current = self.current_branch() == Some(tip.name.as_str());
+                with_filter_entries(entries, tip, current, &self.branch_filter())
+            }
+            _ => entries,
+        };
         let entries = with_worktrees(
             target,
             entries,
@@ -1738,6 +1788,46 @@ mod tests {
             deletes(tip("origin/other", RefKind::RemoteBranch), Some("main")),
             ["Delete origin/other on the remote…"]
         );
+    }
+
+    #[test]
+    fn branch_menus_mute_and_solo_as_the_filter_has_them() {
+        use archipel_model::refs::BranchFilter;
+        let entries = |name: &str, kind, current, filter: &BranchFilter| {
+            let tip = tip(name, kind);
+            labels(&with_filter_entries(
+                menu_entries(&MenuTarget::Ref(tip.clone()), Some("main"), |_| None),
+                &tip,
+                current,
+                filter,
+            ))
+            .into_iter()
+            .filter(|l| l.contains("ute ") || l.contains("olo "))
+            .collect::<Vec<_>>()
+        };
+        let none = BranchFilter::default();
+        assert_eq!(
+            entries("feat", RefKind::LocalBranch, false, &none),
+            ["Mute feat", "Solo feat"]
+        );
+        // The checked-out branch is solo, never muted.
+        assert_eq!(
+            entries("main", RefKind::LocalBranch, true, &none),
+            ["Solo main"]
+        );
+        let mut filter = BranchFilter::default();
+        filter.toggle_mute("origin/feat");
+        filter.toggle_solo("feat");
+        assert_eq!(
+            entries("origin/feat", RefKind::RemoteBranch, false, &filter),
+            ["Unmute origin/feat", "Solo origin/feat"]
+        );
+        assert_eq!(
+            entries("feat", RefKind::LocalBranch, false, &filter),
+            ["Mute feat", "Unsolo feat"]
+        );
+        // Not on a tag.
+        assert!(entries("v1", RefKind::Tag, false, &none).is_empty());
     }
 
     #[test]

@@ -67,36 +67,25 @@ impl HistoryReader for GixReader {
             tips.sort_unstable();
             tips.dedup();
         }
-        if tips.is_empty() {
-            return Ok(());
-        }
-        let sorting = match order {
-            WalkOrder::Topological => topo::Sorting::TopoOrder,
-            WalkOrder::Date => topo::Sorting::DateOrder,
-        };
-        let walk = topo::Builder::from_iters(&repo.objects, tips, None::<Vec<gix::ObjectId>>)
-            .sorting(sorting)
-            .with_commit_graph(repo.commit_graph_if_enabled().ok().flatten())
-            .build()
-            .map_err(backend)?;
-        for (i, info) in walk.enumerate() {
-            if i % 1024 == 0 {
-                cancel.check()?;
-            }
-            let info = info.map_err(backend)?;
-            let node = TopologyNode {
-                oid: to_oid(info.id)?,
-                parents: info
-                    .parent_ids
-                    .iter()
-                    .map(to_oid)
-                    .collect::<Result<_, _>>()?,
-            };
-            if sink(node).is_break() {
-                break;
-            }
-        }
-        Ok(())
+        walk_from(&repo, tips, order, sink, cancel)
+    }
+
+    fn walk_topology_from(
+        &self,
+        path: &RepoPath,
+        order: WalkOrder,
+        starts: &[Oid],
+        sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
+        cancel: &CancelToken,
+    ) -> Result<(), GitError> {
+        let repo = self.open(path)?;
+        let mut tips = starts
+            .iter()
+            .map(|o| to_gix(*o))
+            .collect::<Result<Vec<_>, _>>()?;
+        tips.sort_unstable();
+        tips.dedup();
+        walk_from(&repo, tips, order, sink, cancel)
     }
 
     fn commit_meta(&self, path: &RepoPath, oids: &[Oid]) -> Result<Vec<CommitMeta>, GitError> {
@@ -159,4 +148,44 @@ fn read_commit(repo: &gix::Repository, oid: Oid, message: bool) -> Result<Commit
             String::new()
         },
     })
+}
+
+/// The topology reachable from `tips`, children before parents.
+fn walk_from(
+    repo: &gix::Repository,
+    tips: Vec<gix::ObjectId>,
+    order: WalkOrder,
+    sink: &mut dyn FnMut(TopologyNode) -> ControlFlow<()>,
+    cancel: &CancelToken,
+) -> Result<(), GitError> {
+    if tips.is_empty() {
+        return Ok(());
+    }
+    let sorting = match order {
+        WalkOrder::Topological => topo::Sorting::TopoOrder,
+        WalkOrder::Date => topo::Sorting::DateOrder,
+    };
+    let walk = topo::Builder::from_iters(&repo.objects, tips, None::<Vec<gix::ObjectId>>)
+        .sorting(sorting)
+        .with_commit_graph(repo.commit_graph_if_enabled().ok().flatten())
+        .build()
+        .map_err(backend)?;
+    for (i, info) in walk.enumerate() {
+        if i % 1024 == 0 {
+            cancel.check()?;
+        }
+        let info = info.map_err(backend)?;
+        let node = TopologyNode {
+            oid: to_oid(info.id)?,
+            parents: info
+                .parent_ids
+                .iter()
+                .map(to_oid)
+                .collect::<Result<_, _>>()?,
+        };
+        if sink(node).is_break() {
+            break;
+        }
+    }
+    Ok(())
 }
