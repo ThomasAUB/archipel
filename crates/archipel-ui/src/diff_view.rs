@@ -58,6 +58,10 @@ mod select;
 
 use select::{Caret, TextSelection};
 
+/// Rows kept above the line double-clicked to edit, when its diff shows
+/// again.
+const RETURN_MARGIN: usize = 8;
+
 /// One fixed-height row of a flattened diff.
 #[derive(Clone, Copy)]
 pub(crate) enum DiffRow {
@@ -383,6 +387,15 @@ impl DiffDoc {
             hunk.lines.push(spans);
         }
         hunk.lines[l].clone()
+    }
+
+    /// Brings row `row` back into view, a few rows down, when the doc is
+    /// shown again (after the editor a double-click on it opened).
+    fn return_to(&self, row: usize) {
+        *self
+            .scroll_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(row.saturating_sub(RETURN_MARGIN));
     }
 
     /// The row to scroll to as the doc is first shown, once.
@@ -1085,6 +1098,7 @@ fn render_line_row<V: Staging>(
                 if side.is_some() {
                     file_edit::open(v, file, edit_at, window, cx);
                 } else {
+                    doc.return_to(index);
                     v.edit_from_commit(file, edit_at, window, cx);
                 }
                 return;

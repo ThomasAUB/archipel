@@ -35,7 +35,7 @@ use crate::widgets::{
 };
 
 use super::file_history::{self, BlameDoc, FileHistory, FileMode};
-use super::{OpenDiff, RepoView};
+use super::{DiffReturn, OpenDiff, RepoView};
 
 /// Files above this size are not shown.
 const MAX_VIEW_BYTES: usize = 4 * 1024 * 1024;
@@ -889,16 +889,8 @@ impl RepoView {
         if let Some(OpenDiff::File(open)) = &mut self.open_diff {
             open.editing = editing;
         }
-        if just_edited && !editing {
-            // Saved, cancelled or unreadable: back to the changes.
-            self.open_diff = None;
-            cx.notify();
-            return div().into_any_element();
-        }
-        if was_editing && !editing {
-            // Saved or cancelled: show the file as it is on disk now.
-            self.open_tree_file(path, cx);
-            return self.render_open_file(window, cx);
+        if (just_edited || was_editing) && !editing {
+            return self.editor_closed(path, just_edited, window, cx);
         }
         let bar = if editing {
             file_edit::render_bar(self, cx)
@@ -1168,6 +1160,23 @@ impl RepoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // From a commit's diff: back there once the editor closes.
+        let diff_return = match self.open_diff.take() {
+            Some(open_diff @ OpenDiff::Commit(..)) => Some(DiffReturn {
+                selected: self.selected,
+                multi: self.multi.clone(),
+                stash_selected: self.stash_selected,
+                details: self.details.clone(),
+                compare: self.compare.clone(),
+                message: self.message.clone(),
+                browser: self.browser.as_ref().map(|b| (b.mode, b.open.clone())),
+                open_diff,
+            }),
+            other => {
+                self.open_diff = other;
+                None
+            }
+        };
         if let Some(b) = &mut self.browser {
             b.mode = FileMode::Content;
             b.open = Some(path.clone());
@@ -1184,7 +1193,56 @@ impl RepoView {
                 cancel: CancelToken::new(),
             }));
         }
+        self.diff_return = diff_return;
         file_edit::open(self, path, line, window, cx);
+    }
+
+    /// What shows once the editor on `path` closed (saved, cancelled with
+    /// Esc, or unreadable): the commit's diff the double-click came from;
+    /// else, with the file `just_edited` (no browser), the changes; else
+    /// the file as it is on disk now.
+    fn editor_closed(
+        &mut self,
+        path: String,
+        just_edited: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.return_to_diff(cx) {
+            return div().into_any_element();
+        }
+        if just_edited {
+            self.open_diff = None;
+            cx.notify();
+            return div().into_any_element();
+        }
+        self.open_tree_file(path, cx);
+        self.render_open_file(window, cx)
+    }
+
+    /// Once the editor closes (saved, or cancelled with Esc), shows again
+    /// the commit's diff a double-click left to edit the working-copy file,
+    /// as it was (selection, details, open file, the line in view); false
+    /// when the editor was not opened from one.
+    fn return_to_diff(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(back) = self.diff_return.take() else {
+            return false;
+        };
+        self.selected = back.selected;
+        self.multi = back.multi;
+        self.stash_selected = back.stash_selected;
+        self.wip_selected = false;
+        self.details = back.details;
+        self.compare = back.compare;
+        self.message = back.message;
+        self.open_diff = Some(back.open_diff);
+        if let (Some(b), Some((mode, open))) = (&mut self.browser, back.browser) {
+            b.mode = mode;
+            b.open = open;
+        }
+        self.sync_browser(cx);
+        cx.notify();
+        true
     }
 }
 

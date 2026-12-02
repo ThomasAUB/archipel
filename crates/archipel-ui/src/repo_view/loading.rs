@@ -466,6 +466,7 @@ impl RepoView {
     pub(super) fn select_commit(&mut self, row: u32, oid: Oid, cx: &mut Context<Self>) {
         self.selected = Some(Selected::at(row, oid));
         self.multi.clear();
+        self.diff_return = None;
         self.reword = None;
         self.wip_selected = false;
         self.stash_selected = None;
@@ -509,6 +510,7 @@ impl RepoView {
         };
         self.selected = None;
         self.multi.clear();
+        self.diff_return = None;
         self.wip_selected = false;
         self.stash_selected = Some(oid);
         self.open_diff = None;

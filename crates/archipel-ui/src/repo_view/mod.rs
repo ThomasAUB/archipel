@@ -83,6 +83,20 @@ enum OpenDiff {
     File(files::OpenFile),
 }
 
+/// What a double-click in a commit's diff left to edit the working-copy
+/// file: restored once the editor closes (saved or cancelled).
+struct DiffReturn {
+    selected: Option<Selected>,
+    multi: BTreeMap<u32, Oid>,
+    stash_selected: Option<Oid>,
+    details: Option<(Oid, Arc<DiffDoc>)>,
+    compare: Option<(Oid, Oid, Arc<DiffDoc>)>,
+    message: Option<(Oid, SharedString)>,
+    /// The file browser's mode and open file, while **Files** is on.
+    browser: Option<(file_history::FileMode, Option<String>)>,
+    open_diff: OpenDiff,
+}
+
 /// A stash drawn in the graph, in a row of its own just above the commit
 /// it was made on.
 /// The selected commit. Its row is known only for the graph it was found
@@ -198,6 +212,9 @@ pub struct RepoView {
     loads: Loads,
     /// Diff shown in place of the graph.
     open_diff: Option<OpenDiff>,
+    /// The commit's diff to go back to when the editor a double-click in
+    /// it opened closes.
+    diff_return: Option<DiffReturn>,
     /// The file browser, while **Files** is on.
     browser: Option<files::FileBrowser>,
     /// The staging panel shown for the uncommitted-changes row.
@@ -295,6 +312,7 @@ impl RepoView {
             changes: Vec::new(),
             loads: Loads::default(),
             open_diff: None,
+            diff_return: None,
             browser: None,
             staging,
             name_input,
