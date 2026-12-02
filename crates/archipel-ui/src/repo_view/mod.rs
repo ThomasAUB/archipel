@@ -83,6 +83,17 @@ enum OpenDiff {
     File(files::OpenFile),
 }
 
+/// The commits whose changes the diff of a multi-selection holds
+/// (`DiffReader::range_commits`), marked in the graph.
+struct CompareCommits {
+    /// The ends of the multi-selection they are for: oldest, newest.
+    pair: (Oid, Oid),
+    /// Commits the diff applies.
+    applied: HashSet<Oid>,
+    /// Commits the diff takes back (on the oldest's line, not the newest's).
+    undone: HashSet<Oid>,
+}
+
 /// What a double-click in a commit's diff left to edit the working-copy
 /// file: restored once the editor closes (saved or cancelled).
 struct DiffReturn {
@@ -204,6 +215,8 @@ pub struct RepoView {
     /// Diff of a multi-selection: oldest, newest, and the changes of the
     /// commits from the oldest to the newest, both included.
     compare: Option<(Oid, Oid, Arc<DiffDoc>)>,
+    /// The commits `compare` covers.
+    compare_commits: Option<Arc<CompareCommits>>,
     /// Full message of the selected commit, shown above its files.
     message: Option<(Oid, SharedString)>,
     changes: Vec<FileChange>,
@@ -313,6 +326,7 @@ impl RepoView {
             loads: Loads::default(),
             open_diff: None,
             diff_return: None,
+            compare_commits: None,
             browser: None,
             staging,
             name_input,

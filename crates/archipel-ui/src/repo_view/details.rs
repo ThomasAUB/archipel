@@ -197,7 +197,8 @@ impl RepoView {
                     .child(format!("Comparing {} commits", self.multi.len())),
             )
             .child(line("From", older, old_summary, cx))
-            .child(line("To", newer, new_summary, cx));
+            .child(line("To", newer, new_summary, cx))
+            .children(self.compare_legend(cx));
         let key = format!("compare-{older}-{newer}");
         match self.listed_doc().cloned() {
             Some(doc) => Self::render_diff_details(header, &key, doc, cx),
@@ -214,6 +215,51 @@ impl RepoView {
                 )
                 .into_any_element(),
         }
+    }
+
+    /// Under the ends of a multi-selection: how many commits its diff
+    /// applies and takes back, with the marks the graph shows them with.
+    fn compare_legend(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let commits = self
+            .compare_commits
+            .as_ref()
+            .filter(|c| Some(c.pair) == self.compared())?;
+        let entry = |applied: bool, count: usize, label: &str, cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    super::graph_paint::compare_mark(applied, cx)
+                        .relative()
+                        .h(px(12.0)),
+                )
+                .child(format!("{count} {label}"))
+        };
+        let plural = |n: usize| if n == 1 { "commit" } else { "commits" };
+        let (applied, undone) = (commits.applied.len(), commits.undone.len());
+        Some(
+            div()
+                .flex()
+                .gap_3()
+                .text_xs()
+                .text_color(color(cx, T::FgMuted))
+                .child(entry(
+                    true,
+                    applied,
+                    &format!("{} applied", plural(applied)),
+                    cx,
+                ))
+                .when(undone > 0, |d| {
+                    d.child(entry(
+                        false,
+                        undone,
+                        &format!("{} taken back", plural(undone)),
+                        cx,
+                    ))
+                })
+                .into_any_element(),
+        )
     }
 
     /// Details of a stash: its message, the commit it was made on, and

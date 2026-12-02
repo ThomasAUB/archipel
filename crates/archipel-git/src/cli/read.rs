@@ -851,6 +851,33 @@ impl DiffReader for GitCli {
         ))
     }
 
+    fn range_commits(
+        &self,
+        repo: &RepoPath,
+        oldest: Oid,
+        newest: Oid,
+    ) -> Result<(Vec<Oid>, Vec<Oid>), GitError> {
+        let newest = newest.to_hex();
+        let range = match self.resolve(repo, &format!("{}^", oldest.to_hex()))? {
+            Some(base) => format!("{}...{newest}", base.to_hex()),
+            // A root commit: the diff starts from the empty tree.
+            None => newest,
+        };
+        let text = self.read(repo, &["rev-list", "--left-right", &range])?;
+        let (mut applied, mut undone) = (Vec::new(), Vec::new());
+        for line in text.lines() {
+            // `<` marks the base's side, `>` the newest's; none without a
+            // base.
+            match line.split_at_checked(1) {
+                Some(("<", id)) => undone.push(oid(id, "git rev-list")?),
+                Some((">", id)) => applied.push(oid(id, "git rev-list")?),
+                _ if !line.is_empty() => applied.push(oid(line, "git rev-list")?),
+                _ => {}
+            }
+        }
+        Ok((applied, undone))
+    }
+
     fn worktree_diff(
         &self,
         repo: &RepoPath,
