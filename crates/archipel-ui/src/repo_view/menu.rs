@@ -89,6 +89,12 @@ pub(super) enum MenuAction {
     DeleteBranch(String, DeleteMode),
     /// A remote branch, `remote/branch`, deleted on the remote.
     DeleteRemoteBranch(String),
+    /// Local branch `local` deleted (forced), then its upstream `remote`
+    /// (`remote/branch`) on the remote: the same branch, both places.
+    DeleteBranchAndRemote {
+        local: String,
+        remote: String,
+    },
     DeleteTag(String),
     /// A tag deleted on the remote it is pushed to; the local one stays.
     DeleteRemoteTag(String),
@@ -135,6 +141,11 @@ impl MenuAction {
             Self::DeleteRemoteBranch(name) => {
                 Some(format!("Delete {name} on the remote? Others lose it too."))
             }
+            Self::DeleteBranchAndRemote { local, remote } => Some(format!(
+                "Delete {local} here and {remote} on the remote? Others lose the remote \
+                 branch too; commits of {local} merged nowhere else are only reachable \
+                 through Undo afterwards."
+            )),
             Self::DeleteRemoteTag(name) => Some(format!(
                 "Delete tag {name} on the remote? Others lose it too; the local tag is kept."
             )),
@@ -157,17 +168,19 @@ enum MenuEntry {
         /// action.
         checked: Option<bool>,
     },
-    /// Entries grouped under `label`, shown beside it on hover.
+    /// Entries grouped under `label`, shown beside it on hover; `danger`
+    /// (red) when they all are.
     Submenu {
         label: String,
         entries: Vec<MenuEntry>,
+        danger: bool,
     },
     Separator,
 }
 
 /// The words that group the entries they start, when there are several
 /// of them, into a submenu named after the word.
-const GROUPS: [&str; 4] = ["New", "Squash", "Reset", "Rebase"];
+const GROUPS: [&str; 5] = ["New", "Squash", "Reset", "Rebase", "Delete"];
 
 /// `entries` without the plain rebases when the commit of the menu is in
 /// the current branch's history (`in_head`): rebasing onto it would do
@@ -219,10 +232,15 @@ fn grouped(entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
             out.push(MenuEntry::Submenu {
                 label: GROUPS[g].to_owned(),
                 entries: Vec::new(),
+                danger: true,
             });
             out.len() - 1
         });
-        if let MenuEntry::Submenu { entries, .. } = &mut out[at] {
+        if let MenuEntry::Submenu {
+            entries, danger, ..
+        } = &mut out[at]
+        {
+            *danger &= matches!(entry, MenuEntry::Item { danger: true, .. });
             entries.push(entry);
         }
     }
@@ -542,28 +560,25 @@ fn ref_entries(
     match tip.kind {
         RefKind::LocalBranch => {
             out.push(item("Rename…", A::Name(NameForm::Rename(name.clone()))));
-            if !is_current {
-                out.push(MenuEntry::Separator);
-                out.push(danger(
-                    format!("Delete {name}"),
-                    A::DeleteBranch(name.clone(), DeleteMode::Safe),
-                ));
-                out.push(danger(
-                    format!("Force delete {name}…"),
-                    A::DeleteBranch(name.clone(), DeleteMode::Force),
-                ));
-            }
+            let upstream = local(name).and_then(|l| l.upstream);
+            out.push(MenuEntry::Separator);
+            out.extend(branch_deletes(
+                (!is_current).then_some(name.as_str()),
+                upstream.as_deref(),
+            ));
         }
         RefKind::RemoteBranch => {
             out.push(item(
                 "Change remote URL…",
                 A::ChangeRemoteUrl(Some(name.clone())),
             ));
+            // The local branch tracking it, when it is named after it.
+            let short = name.split_once('/').map_or(name.as_str(), |(_, b)| b);
+            let tracking = local(short)
+                .is_some_and(|l| l.upstream.as_deref() == Some(name.as_str()))
+                && Some(short) != current;
             out.push(MenuEntry::Separator);
-            out.push(danger(
-                format!("Delete {name} on the remote…"),
-                A::DeleteRemoteBranch(name.clone()),
-            ));
+            out.extend(branch_deletes(tracking.then_some(short), Some(name)));
         }
         RefKind::Tag => {
             out.push(item(format!("Push {name}"), A::PushTag(name.clone())));
@@ -578,6 +593,40 @@ fn ref_entries(
     }
     out.push(MenuEntry::Separator);
     out.push(item("Copy name", A::Copy(name.clone())));
+    out
+}
+
+/// The deletes of a branch: local branch `local` (unless checked out),
+/// its upstream `remote` on the remote, and both at once; next to one
+/// another, in the Delete submenu.
+fn branch_deletes(local: Option<&str>, remote: Option<&str>) -> Vec<MenuEntry> {
+    use MenuAction as A;
+    let mut out = Vec::new();
+    if let Some(l) = local {
+        out.push(danger(
+            format!("Delete {l}"),
+            A::DeleteBranch(l.to_owned(), DeleteMode::Safe),
+        ));
+        out.push(danger(
+            format!("Delete {l} (force)…"),
+            A::DeleteBranch(l.to_owned(), DeleteMode::Force),
+        ));
+    }
+    if let Some(r) = remote {
+        out.push(danger(
+            format!("Delete {r} on the remote…"),
+            A::DeleteRemoteBranch(r.to_owned()),
+        ));
+    }
+    if let (Some(l), Some(r)) = (local, remote) {
+        out.push(danger(
+            format!("Delete {l} and {r} on the remote…"),
+            A::DeleteBranchAndRemote {
+                local: l.to_owned(),
+                remote: r.to_owned(),
+            },
+        ));
+    }
     out
 }
 
@@ -707,6 +756,8 @@ fn with_worktrees(
                     id.map(|id| item(format!("Open the worktree of {b}"), A::OpenWorktree(id)))
                 })
             }
+            // Removed with its worktree instead.
+            A::DeleteBranchAndRemote { local: b, .. } if place(b).is_some() => continue,
             A::DeleteBranch(b, _) => match place(b) {
                 Some((Some(id), _)) if !removed_once => {
                     removed_once = true;
@@ -921,6 +972,19 @@ impl RepoView {
                     move |a, p, op| a.delete_remote_branch(p, &name, op, op.cancel()),
                 );
             }
+            MenuAction::DeleteBranchAndRemote { local, remote } => {
+                // The local branch first: Undo brings it back; then the
+                // remote one, which nothing brings back.
+                self.run_as(
+                    OpClass::Network,
+                    format!("Delete {local} and {remote}"),
+                    cx,
+                    move |a, p, op| {
+                        a.delete_branch(p, &local, DeleteMode::Force, None)?;
+                        a.delete_remote_branch(p, &remote, op, op.cancel())
+                    },
+                );
+            }
             MenuAction::DeleteTag(name) => {
                 self.run(format!("Delete tag {name}"), cx, move |a, p, _| {
                     a.delete_tag(p, &name)
@@ -1026,9 +1090,11 @@ impl RepoView {
             .into_iter()
             .enumerate()
             .map(|(i, entry)| match entry {
-                MenuEntry::Submenu { label, entries } => {
-                    render_submenu(i, label, entries, open == Some(i), cx)
-                }
+                MenuEntry::Submenu {
+                    label,
+                    entries,
+                    danger,
+                } => render_submenu(i, label, entries, danger, open == Some(i), cx),
                 entry => render_entry(("repo-menu", i), entry, true, cx),
             })
             .collect();
@@ -1088,6 +1154,7 @@ fn render_submenu(
     i: usize,
     label: String,
     entries: Vec<MenuEntry>,
+    danger: bool,
     open: bool,
     cx: &mut Context<RepoView>,
 ) -> AnyElement {
@@ -1115,6 +1182,7 @@ fn render_submenu(
             }
         }))
         .on_click(cx.listener(move |v, _, _, cx| open_it(v, cx)))
+        .when(danger, |d| d.text_color(color(cx, T::StatusError)))
         .child(label)
         .child(div().text_color(color(cx, T::FgMuted)).child("▸"));
     if !open {
@@ -1243,8 +1311,13 @@ mod tests {
             .iter()
             .map(|e| match e {
                 MenuEntry::Item { label, .. } => label.clone(),
-                MenuEntry::Submenu { label, entries } => {
-                    format!("{label} ▸ [{}]", labels(entries).join(", "))
+                MenuEntry::Submenu {
+                    label,
+                    entries,
+                    danger,
+                } => {
+                    let red = if *danger { " (red)" } else { "" };
+                    format!("{label}{red} ▸ [{}]", labels(entries).join(", "))
                 }
                 MenuEntry::Separator => "—".to_owned(),
             })
@@ -1624,6 +1697,47 @@ mod tests {
             ]
         );
         assert!(entries(main.clone(), main).is_empty());
+    }
+
+    #[test]
+    fn a_branch_and_its_upstream_are_deleted_from_one_red_submenu() {
+        let local = |b: &str| {
+            (b == "feat").then(|| LocalCounterpart {
+                upstream: Some("origin/feat".into()),
+            })
+        };
+        let deletes = |tip: RefTip, current: Option<&str>| {
+            labels(&grouped(menu_entries(
+                &MenuTarget::Ref(tip),
+                current,
+                local,
+            )))
+            .into_iter()
+            .filter(|l| l.starts_with("Delete"))
+            .collect::<Vec<_>>()
+        };
+        let all = "Delete (red) ▸ [Delete feat, Delete feat (force)…, \
+                   Delete origin/feat on the remote…, \
+                   Delete feat and origin/feat on the remote…]";
+        // From the local branch and from its upstream: the same four.
+        assert_eq!(
+            deletes(tip("feat", RefKind::LocalBranch), Some("main")),
+            [all]
+        );
+        assert_eq!(
+            deletes(tip("origin/feat", RefKind::RemoteBranch), Some("main")),
+            [all]
+        );
+        // Checked out: only the remote one, alone.
+        assert_eq!(
+            deletes(tip("feat", RefKind::LocalBranch), Some("feat")),
+            ["Delete origin/feat on the remote…"]
+        );
+        // No local branch tracking it.
+        assert_eq!(
+            deletes(tip("origin/other", RefKind::RemoteBranch), Some("main")),
+            ["Delete origin/other on the remote…"]
+        );
     }
 
     #[test]
