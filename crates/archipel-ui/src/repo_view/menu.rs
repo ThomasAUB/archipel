@@ -69,6 +69,8 @@ pub(super) enum MenuAction {
     Reset(Oid, ResetMode),
     Merge(String),
     Rebase(String),
+    /// Rebases the current branch onto this commit.
+    RebaseOntoCommit(Oid),
     /// Checks out local branch `into`, then merges `rev` into it.
     MergeInto {
         rev: String,
@@ -246,6 +248,10 @@ fn commit_entries(oid: Oid, refs: &[RefTip], current: Option<&str>) -> Vec<MenuE
         out.push(item(
             format!("Squash from here to {onto}…"),
             A::Squash(SquashRange::UpToHead(oid)),
+        ));
+        out.push(item(
+            format!("Rebase {onto} onto this commit"),
+            A::RebaseOntoCommit(oid),
         ));
     }
     out.extend([
@@ -753,6 +759,10 @@ impl RepoView {
                     a.rebase(p, &onto)
                 });
             }
+            MenuAction::RebaseOntoCommit(oid) => {
+                let label = format!("Rebase onto {}", oid.short(SHORT_OID));
+                self.run(label, cx, move |a, p, _| a.rebase(p, &oid.to_hex()));
+            }
             MenuAction::MergeInto { rev, into } => {
                 self.run(format!("Merge {rev} into {into}"), cx, move |a, p, _| {
                     a.checkout(p, &CheckoutTarget::Branch(into), None)?;
@@ -1141,6 +1151,34 @@ mod tests {
                 tip("main", RefKind::LocalBranch)
             ]),
             [MenuAction::Squash(SquashRange::IntoParent(oid))]
+        );
+    }
+
+    #[test]
+    fn commit_menu_rebases_the_current_branch_onto_it_except_on_head() {
+        let oid = Oid::from_bytes(&[6; 20]).unwrap();
+        let rebases = |refs: Vec<RefTip>| -> usize {
+            let entries = menu_entries(
+                &MenuTarget::Commit {
+                    oid,
+                    refs,
+                    focus: None,
+                },
+                Some("main"),
+                |_| Some(LocalCounterpart::default()),
+            );
+            actions(&entries)
+                .into_iter()
+                .filter(|a| **a == MenuAction::RebaseOntoCommit(oid))
+                .count()
+        };
+        assert_eq!(rebases(Vec::new()), 1);
+        assert_eq!(
+            rebases(vec![
+                tip("HEAD", RefKind::Head),
+                tip("main", RefKind::LocalBranch)
+            ]),
+            0
         );
     }
 
