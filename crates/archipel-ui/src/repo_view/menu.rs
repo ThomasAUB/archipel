@@ -70,14 +70,12 @@ pub(super) enum MenuAction {
     Revert(Oid),
     /// Opens the squash dialog once the range is checked.
     Squash(SquashRange),
-    /// Opens the interactive rebase dialog from this commit once its
-    /// commits are read.
-    InteractiveRebase(Oid),
+    /// Opens the interactive rebase of the current branch onto this commit
+    /// or branch once its commits are read.
+    InteractiveRebase(String),
     Reset(Oid, ResetMode),
     Merge(String),
     Rebase(String),
-    /// Rebases the current branch onto this commit.
-    RebaseOntoCommit(Oid),
     /// Checks out local branch `into`, then merges `rev` into it.
     MergeInto {
         rev: String,
@@ -303,17 +301,13 @@ fn commit_entries(oid: Oid, refs: &[RefTip], current: Option<&str>) -> Vec<MenuE
             format!("Squash from here to {onto}…"),
             A::Squash(SquashRange::UpToHead(oid)),
         ));
+        // Onto a commit, a plain rebase is seldom what is meant: only the
+        // interactive one is offered.
         out.push(item(
-            format!("Rebase {onto} onto this commit"),
-            A::RebaseOntoCommit(oid),
+            format!("Rebase {onto} onto this commit (interactive)…"),
+            A::InteractiveRebase(oid.to_hex()),
         ));
     }
-    // Reworks the current branch from this commit: refused, with the
-    // reason, off its first-parent history.
-    out.push(item(
-        format!("Interactive rebase of {onto} from here…"),
-        A::InteractiveRebase(oid),
-    ));
     out.extend([
         item(
             format!("Reset {onto} here (soft)"),
@@ -485,6 +479,10 @@ fn ref_entries(
             format!("Rebase {into} onto {name}"),
             A::Rebase(name.clone()),
         ));
+        out.push(item(
+            format!("Rebase {into} onto {name} (interactive)…"),
+            A::InteractiveRebase(name.clone()),
+        ));
     }
     if matches!(
         tip.kind,
@@ -603,17 +601,21 @@ fn drop_entries(source: &RefTip, target: &RefTip, current: Option<&str>) -> Vec<
         });
     }
     if source.kind == RefKind::LocalBranch {
-        out.push(if Some(s.as_str()) == current {
-            item(format!("Rebase {s} onto {t}"), A::Rebase(t.clone()))
+        if Some(s.as_str()) == current {
+            out.push(item(format!("Rebase {s} onto {t}"), A::Rebase(t.clone())));
+            out.push(item(
+                format!("Rebase {s} onto {t} (interactive)…"),
+                A::InteractiveRebase(t.clone()),
+            ));
         } else {
-            item(
+            out.push(item(
                 format!("Checkout {s} and rebase it onto {t}"),
                 A::RebaseBranch {
                     branch: s.clone(),
                     onto: t.clone(),
                 },
-            )
-        });
+            ));
+        }
     }
     out
 }
@@ -804,7 +806,7 @@ impl RepoView {
                 );
             }
             MenuAction::Squash(range) => self.start_squash(range, window, cx),
-            MenuAction::InteractiveRebase(oid) => self.start_rebase(oid, window, cx),
+            MenuAction::InteractiveRebase(onto) => self.start_rebase(onto, window, cx),
             MenuAction::Reset(oid, mode) => {
                 self.run(
                     format!("Reset to {}", oid.short(SHORT_OID)),
@@ -821,10 +823,6 @@ impl RepoView {
                 self.run(format!("Rebase onto {onto}"), cx, move |a, p, _| {
                     a.rebase(p, &onto)
                 });
-            }
-            MenuAction::RebaseOntoCommit(oid) => {
-                let label = format!("Rebase onto {}", oid.short(SHORT_OID));
-                self.run(label, cx, move |a, p, _| a.rebase(p, &oid.to_hex()));
             }
             MenuAction::MergeInto { rev, into } => {
                 self.run(format!("Merge {rev} into {into}"), cx, move |a, p, _| {
@@ -1360,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_menu_rebases_the_current_branch_onto_it_except_on_head() {
+    fn commit_menu_rebases_interactively_onto_it_except_on_head() {
         let oid = Oid::from_bytes(&[6; 20]).unwrap();
         let rebases = |refs: Vec<RefTip>| -> usize {
             let entries = menu_entries(
@@ -1374,7 +1372,11 @@ mod tests {
             );
             actions(&entries)
                 .into_iter()
-                .filter(|a| **a == MenuAction::RebaseOntoCommit(oid))
+                .filter(|a| match a {
+                    MenuAction::Rebase(_) => panic!("a plain rebase onto a commit"),
+                    MenuAction::InteractiveRebase(onto) => *onto == oid.to_hex(),
+                    _ => false,
+                })
                 .count()
         };
         assert_eq!(rebases(Vec::new()), 1);
@@ -1527,6 +1529,7 @@ mod tests {
                     into: "feat".into()
                 },
                 MenuAction::Rebase("feat".into()),
+                MenuAction::InteractiveRebase("feat".into()),
             ]
         );
         // A remote branch cannot be rebased nor merged into.
@@ -1536,7 +1539,10 @@ mod tests {
         );
         assert_eq!(
             entries(main.clone(), remote.clone()),
-            vec![MenuAction::Rebase("origin/feat".into())]
+            vec![
+                MenuAction::Rebase("origin/feat".into()),
+                MenuAction::InteractiveRebase("origin/feat".into()),
+            ]
         );
         assert!(entries(main.clone(), main).is_empty());
     }

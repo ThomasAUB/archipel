@@ -988,31 +988,31 @@ impl RepoActions {
             .record(repo, rec, || self.git.rewriter.merge(repo, rev, mode))
     }
 
-    /// The commits an interactive rebase from `oldest` works on, oldest
-    /// first, with their messages; fails, with the reason, when it cannot
-    /// rework them (a merge among them, `oldest` off the current branch).
+    /// The commits an interactive rebase of the current branch onto `onto`
+    /// works on, oldest first, with their messages; fails, with the
+    /// reason, when it cannot rework them (a merge among them, none).
     pub fn rebase_commits(
         &self,
         repo: &RepoPath,
-        oldest: Oid,
+        onto: &str,
     ) -> Result<Vec<archipel_model::history::RebaseCommit>, OpError> {
-        Ok(self.git.rewriter.rebase_commits(repo, oldest)?)
+        Ok(self.git.rewriter.rebase_commits(repo, onto)?)
     }
 
-    /// Reworks the current branch from `oldest` with `steps` (an
-    /// interactive rebase); stops on a conflict as a rebase does.
+    /// Rebases the current branch onto `onto` with `steps` (an interactive
+    /// rebase); stops on a conflict as a rebase does.
     pub fn interactive_rebase(
         &self,
         repo: &RepoPath,
-        oldest: Oid,
+        onto: &str,
         steps: &[archipel_model::requests::RebaseStep],
     ) -> Result<(), OpError> {
         let rec = Recording::new(
             OperationKind::Rebase,
-            format!("Interactive rebase from {}", oldest.short(8)),
+            format!("Interactive rebase onto {onto}"),
         );
         self.journal.record(repo, rec, || {
-            self.git.rewriter.interactive_rebase(repo, oldest, steps)
+            self.git.rewriter.interactive_rebase(repo, onto, steps)
         })
     }
 

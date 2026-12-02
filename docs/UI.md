@@ -154,7 +154,7 @@ What a Repo Tab shows (spec §5). [repo_view.rs](../crates/archipel-ui/src/repo_
 | **Drop Menu** | Shown when a branch is dropped on another: merge, rebase, fast-forward. Never a silent action. |
 | **Confirm Dialog** | Modal asking before an action that may lose work. (`render_confirm`) |
 | **Squash Dialog** | Modal opened from the Graph Menu once the commits to squash are checked: the combined messages to edit, Squash / Cancel. (`render_squash`) |
-| **Interactive Rebase Dialog** | Modal opened by *Interactive rebase of <branch> from here…* in the Graph Menu: the commits from that one to HEAD, newest on top, each with ↑ / ↓ to move it, Pick / Reword / Squash / Fixup / Drop chips and, when reworded, its message to edit; Rebase / Cancel. (`render_rebase`, `RebaseDialog`) |
+| **Interactive Rebase View** | Shown in place of the Commit Graph by *Rebase <branch> onto … (interactive)…* in the Graph Menu: a header (branch, target, count, keys), the commits rebased newest on top above the target, each row with a drag handle, its action buttons P / R / S / F / D (the current one filled with its color), id, summary (struck out when dropped, indented with ↳ when melded) and author, a message editor under it while reworded; Reset / Cancel / Start rebase below. (`rebase::RebaseDialog`, `render_rebase`) |
 | **Repo Status Line** | Last operation result under the panes, git's hard-wrapped lines joined back across the width; long messages are condensed to a few lines with **Show all** / **Less**, **Copy** copies the whole message, a click on the text dismisses it. |
 
 ## 6. Shared panels

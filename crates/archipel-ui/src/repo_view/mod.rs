@@ -250,7 +250,8 @@ pub struct RepoView {
     confirm: Option<Confirm>,
     /// The squash dialog, once the range is checked.
     squash: Option<squash::SquashDialog>,
-    /// The interactive rebase dialog, once its commits are read.
+    /// The interactive rebase, shown in place of the graph once its
+    /// commits are read.
     rebase: Option<rebase::RebaseDialog>,
     /// The message of the selected commit, while edited in the details pane.
     reword: Option<reword::RewordEdit>,
@@ -783,7 +784,9 @@ impl Render for RepoView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = self.core.ui_state().unwrap_or_default();
         let refs = self.render_refs_pane(&ui, cx);
-        let centre = if matches!(self.open_diff, Some(OpenDiff::File(_))) {
+        let centre = if let Some(rebase) = self.render_rebase(cx) {
+            rebase
+        } else if matches!(self.open_diff, Some(OpenDiff::File(_))) {
             self.render_open_file(window, cx)
         } else if self.open_diff.is_some() {
             self.render_open_diff(window, cx)
@@ -824,7 +827,6 @@ impl Render for RepoView {
         let confirm = self.render_confirm(cx);
         let worktree_prompt = self.render_worktree_prompt(cx);
         let squash = self.render_squash(cx);
-        let rebase = self.render_rebase(cx);
         let menu = self.render_menu(cx);
         let name_form = self.render_name_form(cx);
         let ignore = crate::ignore::render(self, cx);
@@ -855,7 +857,6 @@ impl Render for RepoView {
             .children(confirm)
             .children(worktree_prompt)
             .children(squash)
-            .children(rebase)
             .children(ignore)
             .children(menu)
     }

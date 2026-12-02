@@ -1082,6 +1082,7 @@ fn interactive_rebase_reorders_rewords_melds_and_drops() {
     use RebaseAction::{Drop, Fixup, Pick, Squash};
 
     let (repo, path, cli) = setup();
+    let base = cli.resolve(&path, "HEAD").unwrap().unwrap().to_hex();
     let add_a = commit_file(&repo, "a1.txt", "a\n", "add a");
     let add_b = commit_file(&repo, "b.txt", "b\n", "add b");
     let add_c = commit_file(&repo, "c.txt", "c\n", "add c");
@@ -1090,7 +1091,8 @@ fn interactive_rebase_reorders_rewords_melds_and_drops() {
     // A local change the rebase stashes and restores.
     repo.write("a.txt", "local\n").unwrap();
 
-    let listed = cli.rebase_commits(&path, add_a).unwrap();
+    let listed = cli.rebase_commits(&path, &base).unwrap();
+    assert_eq!(listed[0].author, "Fixture Author");
     let listed: Vec<Oid> = listed.iter().map(|c| c.oid).collect();
     assert_eq!(listed, [add_a, add_b, add_c, add_d, add_e]);
 
@@ -1101,7 +1103,7 @@ fn interactive_rebase_reorders_rewords_melds_and_drops() {
         rebase_step(add_d, Drop, None),
         rebase_step(add_e, Fixup, None),
     ];
-    cli.interactive_rebase(&path, add_a, &steps).unwrap();
+    cli.interactive_rebase(&path, &base, &steps).unwrap();
 
     assert_eq!(subjects(&repo), ["a and b", "c, reworded", "initial"]);
     // `e` melded into `a and b`, `d` left out.
@@ -1115,22 +1117,36 @@ fn interactive_rebase_reorders_rewords_melds_and_drops() {
 }
 
 #[test]
-fn interactive_rebase_from_the_root_commit() {
+fn interactive_rebase_onto_another_branch() {
     use RebaseAction::Pick;
 
     let (repo, path, cli) = setup();
-    let root = Oid::from_hex(&repo.git(&["rev-parse", "HEAD"]).unwrap()).unwrap();
+    repo.git(&["checkout", "-q", "-b", "side"]).unwrap();
+    let shared = commit_file(&repo, "shared.txt", "shared\n", "shared");
+    commit_file(&repo, "s.txt", "s\n", "side");
+    repo.git(&["checkout", "-q", "-"]).unwrap();
     let b = commit_file(&repo, "b.txt", "b\n", "add b");
+    // The same change as `shared`, which `side` already has: left out.
+    repo.git(&["cherry-pick", &shared.to_hex()]).unwrap();
+    let c = commit_file(&repo, "c.txt", "c\n", "add c");
+
+    let listed: Vec<Oid> = cli
+        .rebase_commits(&path, "side")
+        .unwrap()
+        .iter()
+        .map(|c| c.oid)
+        .collect();
+    assert_eq!(listed, [b, c]);
     cli.interactive_rebase(
         &path,
-        root,
-        &[
-            rebase_step(b, Pick, None),
-            rebase_step(root, Pick, Some("first")),
-        ],
+        "side",
+        &[rebase_step(c, Pick, None), rebase_step(b, Pick, None)],
     )
     .unwrap();
-    assert_eq!(subjects(&repo), ["first", "add b"]);
+    assert_eq!(
+        subjects(&repo),
+        ["add b", "add c", "side", "shared", "initial"]
+    );
 }
 
 #[test]
@@ -1138,12 +1154,13 @@ fn interactive_rebase_stops_on_a_conflict_and_aborts() {
     use RebaseAction::Pick;
 
     let (repo, path, cli) = setup();
+    let base = cli.resolve(&path, "HEAD").unwrap().unwrap().to_hex();
     let one = commit_file(&repo, "a.txt", "one\nTWO\nthree\n", "two upper");
     let two = commit_file(&repo, "a.txt", "one\nTWO!\nthree\n", "two loud");
     let head = cli.resolve(&path, "HEAD").unwrap();
     // `two` before `one`: its change does not apply without `one`'s.
     let swapped = [rebase_step(two, Pick, None), rebase_step(one, Pick, None)];
-    assert!(cli.interactive_rebase(&path, one, &swapped).is_err());
+    assert!(cli.interactive_rebase(&path, &base, &swapped).is_err());
     assert_eq!(
         cli.summary(&path).unwrap().in_progress,
         Some(RepoOp::Rebase)
@@ -1154,16 +1171,18 @@ fn interactive_rebase_stops_on_a_conflict_and_aborts() {
 }
 
 #[test]
-fn interactive_rebase_refuses_merges_and_commits_off_the_branch() {
+fn interactive_rebase_refuses_merges_and_nothing_to_rebase() {
     let (repo, path, cli) = setup();
-    let base = Oid::from_hex(&repo.git(&["rev-parse", "HEAD"]).unwrap()).unwrap();
+    let base = cli.resolve(&path, "HEAD").unwrap().unwrap().to_hex();
     repo.git(&["checkout", "-q", "-b", "side"]).unwrap();
-    let side = commit_file(&repo, "s.txt", "s\n", "side");
+    commit_file(&repo, "s.txt", "s\n", "side");
     repo.git(&["checkout", "-q", "-"]).unwrap();
     commit_file(&repo, "m.txt", "m\n", "main");
     repo.git(&["merge", "-q", "--no-edit", "side"]).unwrap();
-    // `side` is not on the first-parent history; a merge is after `base`.
-    assert!(cli.rebase_commits(&path, side).is_err());
-    let err = cli.rebase_commits(&path, base).unwrap_err().to_string();
+    // A merge is after `base`.
+    let err = cli.rebase_commits(&path, &base).unwrap_err().to_string();
     assert!(err.contains("merge"), "{err}");
+    // `HEAD` itself has every commit of `HEAD`.
+    let err = cli.rebase_commits(&path, "HEAD").unwrap_err().to_string();
+    assert!(err.contains("nothing to rebase"), "{err}");
 }
