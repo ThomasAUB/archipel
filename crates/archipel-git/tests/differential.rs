@@ -383,7 +383,7 @@ fn tags_carry_when_they_were_made() {
 
 #[test]
 fn range_commits_are_what_the_range_diff_holds() {
-    use archipel_model::ports::DiffReader;
+    use archipel_model::ports::{DiffReader, RangeStart};
 
     let repo = archipel_fixtures::TestRepo::new().unwrap();
     let dir = repo.path();
@@ -408,10 +408,11 @@ fn range_commits_are_what_the_range_diff_holds() {
         v.sort_unstable();
         v
     };
-    let range = |oldest, newest| {
-        let (applied, undone) = cli.range_commits(&path, oldest, newest).unwrap();
+    let from = |start, newest| {
+        let (applied, undone) = cli.range_commits(&path, start, newest).unwrap();
         (sorted(applied), sorted(undone))
     };
+    let range = |oldest, newest| from(RangeStart::ParentOf(oldest), newest);
 
     // One line: the commits from the oldest to the newest.
     assert_eq!(range(one, two), (sorted(vec![one, two]), vec![]));
@@ -422,4 +423,10 @@ fn range_commits_are_what_the_range_diff_holds() {
     assert_eq!(range(three, s2), (sorted(vec![s1, s2]), vec![two]));
     // From `two`'s parent, on the side branch's line: nothing taken back.
     assert_eq!(range(two, s2), (sorted(vec![s1, s2]), vec![]));
+    // Between two commits: not the oldest one.
+    assert_eq!(from(RangeStart::At(one), two), (vec![two], vec![]));
+    assert_eq!(
+        from(RangeStart::At(two), s2),
+        (sorted(vec![s1, s2]), vec![two])
+    );
 }

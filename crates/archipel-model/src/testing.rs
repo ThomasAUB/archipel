@@ -468,7 +468,7 @@ impl DiffReader for FakeGit {
     fn range_diff(
         &self,
         repo: &RepoPath,
-        _oldest: Oid,
+        _start: crate::ports::RangeStart,
         newest: Oid,
     ) -> Result<Vec<FileDiff>, GitError> {
         self.read(repo, "range_diff", |r| {

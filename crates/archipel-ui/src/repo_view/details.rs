@@ -155,7 +155,12 @@ impl RepoView {
 
     /// The diff of a multi-selection: the changes of its commits from the
     /// oldest to the newest, both included.
-    fn render_compare(&mut self, (older, newer): (Oid, Oid), cx: &mut Context<Self>) -> AnyElement {
+    fn render_compare(
+        &mut self,
+        (start, newer): (archipel_model::ports::RangeStart, Oid),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let older = start.commit();
         let summary = |oid: Oid| {
             self.multi
                 .iter()
@@ -194,12 +199,20 @@ impl RepoView {
             .child(
                 div()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(format!("Comparing {} commits", self.multi.len())),
+                    .child(match start {
+                        // Ctrl+click on two: what changed after the oldest.
+                        archipel_model::ports::RangeStart::At(_) => {
+                            "Changes between 2 commits".to_owned()
+                        }
+                        archipel_model::ports::RangeStart::ParentOf(_) => {
+                            format!("Changes of {} commits", self.multi.len())
+                        }
+                    }),
             )
             .child(line("From", older, old_summary, cx))
             .child(line("To", newer, new_summary, cx))
             .children(self.compare_legend(cx));
-        let key = format!("compare-{older}-{newer}");
+        let key = format!("compare-{start:?}-{newer}");
         match self.listed_doc().cloned() {
             Some(doc) => Self::render_diff_details(header, &key, doc, cx),
             None => div()

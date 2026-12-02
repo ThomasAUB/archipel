@@ -254,6 +254,26 @@ pub trait ChurnReader: Send + Sync {
     }
 }
 
+/// Where a range diff starts, below its newest commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RangeStart {
+    /// From the first parent of this commit (the empty tree for a root
+    /// commit): the diff holds this commit's changes.
+    ParentOf(Oid),
+    /// From this commit: the diff holds only what came after it.
+    At(Oid),
+}
+
+impl RangeStart {
+    /// The commit the range starts from or after.
+    #[must_use]
+    pub fn commit(self) -> Oid {
+        match self {
+            Self::ParentOf(oid) | Self::At(oid) => oid,
+        }
+    }
+}
+
 /// Which side of the working copy to diff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffSide {
@@ -267,27 +287,27 @@ pub enum DiffSide {
 pub trait DiffReader: Send + Sync {
     /// Diff of a commit against its first parent (or the empty tree).
     fn commit_diff(&self, repo: &RepoPath, commit: Oid) -> Result<Vec<FileDiff>, GitError>;
-    /// Changes of the commits from `oldest` to `newest`, both included:
-    /// diff from the first parent of `oldest` (the empty tree for a root
-    /// commit) to `newest`.
+    /// Changes from `start` to `newest`: of the commits from the oldest
+    /// one to `newest`, both included ([`RangeStart::ParentOf`]), or
+    /// between the two ([`RangeStart::At`]).
     fn range_diff(
         &self,
         repo: &RepoPath,
-        oldest: Oid,
+        start: RangeStart,
         newest: Oid,
     ) -> Result<Vec<FileDiff>, GitError>;
     /// The commits whose changes [`range_diff`](Self::range_diff) of
-    /// `oldest` and `newest` holds: `(applied, undone)`, the commits
-    /// `newest` reaches and the first parent of `oldest` does not, then the
-    /// other way round (when they are on different lines, the diff takes
-    /// those back). The default finds none.
+    /// `start` and `newest` holds: `(applied, undone)`, the commits
+    /// `newest` reaches and the start does not, then the other way round
+    /// (when they are on different lines, the diff takes those back). The
+    /// default finds none.
     fn range_commits(
         &self,
         repo: &RepoPath,
-        oldest: Oid,
+        start: RangeStart,
         newest: Oid,
     ) -> Result<(Vec<Oid>, Vec<Oid>), GitError> {
-        let _ = (repo, oldest, newest);
+        let _ = (repo, start, newest);
         Ok((Vec::new(), Vec::new()))
     }
     /// Working copy diff, optionally limited to one path.
