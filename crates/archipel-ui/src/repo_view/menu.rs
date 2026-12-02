@@ -1059,16 +1059,17 @@ fn render_submenu(
         })
         .collect();
     row.child(
-        div()
-            .id(("repo-submenu", i))
-            .absolute()
-            .left_full()
-            .top(px(-5.0))
-            .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
-                v.menu_sub_hovered = *hovered;
-                cx.notify();
-            }))
-            .child(context_menu(cx).children(items)),
+        div().absolute().left_full().top(px(-5.0)).child(
+            // On the menu frame itself: it occludes what is behind it,
+            // its own parent included.
+            context_menu(cx)
+                .id(("repo-submenu", i))
+                .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
+                    v.menu_sub_hovered = *hovered;
+                    cx.notify();
+                }))
+                .children(items),
+        ),
     )
     .into_any_element()
 }
