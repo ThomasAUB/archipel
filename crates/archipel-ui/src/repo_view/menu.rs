@@ -10,9 +10,13 @@ use archipel_model::submodule::SubmoduleInfo;
 use archipel_model::ui_state::GraphColumn;
 use archipel_model::{Oid, RepoId, RepoPath};
 use archipel_ops::{OpClass, OpError};
+use archipel_theme::ColorToken as T;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClipboardItem, Context, Pixels, Point, Window};
+use gpui_kit::{
+    AnyElement, ClipboardItem, Context, ElementId, Pixels, Point, SharedString, Window, div, px,
+};
 
+use crate::theme::color;
 use crate::widgets::{
     SHORT_OID, check_menu_item, context_menu, menu_item, menu_separator, popup_at,
 };
@@ -152,7 +156,54 @@ enum MenuEntry {
         /// action.
         checked: Option<bool>,
     },
+    /// Entries grouped under `label`, shown beside it on hover.
+    Submenu {
+        label: String,
+        entries: Vec<MenuEntry>,
+    },
     Separator,
+}
+
+/// The words that group the entries they start, when there are several
+/// of them, into a submenu named after the word.
+const GROUPS: [&str; 4] = ["New", "Squash", "Reset", "Rebase"];
+
+/// `entries` with the entries starting with each word of [`GROUPS`]
+/// gathered in a submenu where the first of them was, when there are
+/// several; a lone one stays as it is.
+fn grouped(entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
+    let group_of = |entry: &MenuEntry| match entry {
+        MenuEntry::Item { label, .. } => GROUPS.iter().position(|w| {
+            label
+                .strip_prefix(w)
+                .is_some_and(|rest| rest.starts_with(' '))
+        }),
+        _ => None,
+    };
+    let mut counts = [0usize; GROUPS.len()];
+    for g in entries.iter().filter_map(group_of) {
+        counts[g] += 1;
+    }
+    let mut out: Vec<MenuEntry> = Vec::with_capacity(entries.len());
+    // Where each group's submenu is in `out`, once placed.
+    let mut placed: [Option<usize>; GROUPS.len()] = [None; GROUPS.len()];
+    for entry in entries {
+        let Some(g) = group_of(&entry).filter(|&g| counts[g] > 1) else {
+            out.push(entry);
+            continue;
+        };
+        let at = *placed[g].get_or_insert_with(|| {
+            out.push(MenuEntry::Submenu {
+                label: GROUPS[g].to_owned(),
+                entries: Vec::new(),
+            });
+            out.len() - 1
+        });
+        if let MenuEntry::Submenu { entries, .. } = &mut out[at] {
+            entries.push(entry);
+        }
+    }
+    out
 }
 
 fn item(label: impl Into<String>, action: MenuAction) -> MenuEntry {
@@ -316,9 +367,9 @@ fn badge_entries(
     let in_commit = |e: &MenuEntry| match e {
         MenuEntry::Item { action, .. } => commit.iter().any(|c| match c {
             MenuEntry::Item { action: a, .. } => a == action,
-            MenuEntry::Separator => false,
+            MenuEntry::Separator | MenuEntry::Submenu { .. } => false,
         }),
-        MenuEntry::Separator => false,
+        MenuEntry::Separator | MenuEntry::Submenu { .. } => false,
     };
     let reference = ref_entries(tip, current, local);
     let (copies, reference): (Vec<_>, Vec<_>) = reference
@@ -703,6 +754,7 @@ impl RepoView {
         cx: &mut Context<Self>,
     ) {
         self.menu = Some((target, position));
+        self.menu_open_group = None;
         cx.notify();
     }
 
@@ -894,25 +946,17 @@ impl RepoView {
             &self.worktree_branches,
             self.current_branch(),
         );
-        let rows = entries
+        let open = self.menu_open_group;
+        let rows: Vec<AnyElement> = grouped(entries)
             .into_iter()
             .enumerate()
             .map(|(i, entry)| match entry {
-                MenuEntry::Separator => menu_separator(cx).into_any_element(),
-                MenuEntry::Item {
-                    label,
-                    action,
-                    danger,
-                    checked,
-                } => match checked {
-                    Some(on) => check_menu_item(("repo-menu", i), label, on, cx),
-                    None => menu_item(("repo-menu", i), label, danger, cx),
+                MenuEntry::Submenu { label, entries } => {
+                    render_submenu(i, label, entries, open == Some(i), cx)
                 }
-                .on_click(cx.listener(move |v, _, window, cx| {
-                    v.choose(action.clone(), window, cx);
-                }))
-                .into_any_element(),
-            });
+                entry => render_entry(("repo-menu", i), entry, true, cx),
+            })
+            .collect();
         let menu = context_menu(cx)
             .on_mouse_down_out(cx.listener(|v, _, _, cx| {
                 v.menu = None;
@@ -921,6 +965,102 @@ impl RepoView {
             .children(rows);
         Some(popup_at(position, menu).into_any_element())
     }
+}
+
+/// An entry of the right-click menu: an action, or a rule. Hovering an
+/// action of the menu itself (`top`) closes the open submenu.
+fn render_entry(
+    id: impl Into<ElementId>,
+    entry: MenuEntry,
+    top: bool,
+    cx: &mut Context<RepoView>,
+) -> AnyElement {
+    let MenuEntry::Item {
+        label,
+        action,
+        danger,
+        checked,
+    } = entry
+    else {
+        // A rule (submenus hold no submenu).
+        return menu_separator(cx).into_any_element();
+    };
+    match checked {
+        Some(on) => check_menu_item(id, label, on, cx),
+        None => menu_item(id, label, danger, cx),
+    }
+    .on_click(cx.listener(move |v, _, window, cx| {
+        v.choose(action.clone(), window, cx);
+    }))
+    .when(top, |d| {
+        d.on_hover(cx.listener(|v, hovered: &bool, _, cx| {
+            if *hovered && v.menu_open_group.is_some() {
+                v.menu_open_group = None;
+                cx.notify();
+            }
+        }))
+    })
+    .into_any_element()
+}
+
+/// Row `i` of the right-click menu holding `entries` under `label`: they
+/// show beside it while it is `open`, which hovering or clicking it does.
+fn render_submenu(
+    i: usize,
+    label: String,
+    entries: Vec<MenuEntry>,
+    open: bool,
+    cx: &mut Context<RepoView>,
+) -> AnyElement {
+    let hover = color(cx, T::BgHover);
+    let open_it = move |v: &mut RepoView, cx: &mut Context<RepoView>| {
+        if v.menu_open_group != Some(i) {
+            v.menu_open_group = Some(i);
+            cx.notify();
+        }
+    };
+    let row = div()
+        .id(("repo-menu", i))
+        .relative()
+        .px_3()
+        .py_1()
+        .flex()
+        .justify_between()
+        .gap_4()
+        .cursor_pointer()
+        .when(open, |d| d.bg(hover))
+        .hover(move |s| s.bg(hover))
+        .on_hover(cx.listener(move |v, hovered: &bool, _, cx| {
+            if *hovered {
+                open_it(v, cx);
+            }
+        }))
+        .on_click(cx.listener(move |v, _, _, cx| open_it(v, cx)))
+        .child(label)
+        .child(div().text_color(color(cx, T::FgMuted)).child("▸"));
+    if !open {
+        return row.into_any_element();
+    }
+    let items: Vec<AnyElement> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(j, e)| {
+            render_entry(
+                SharedString::from(format!("repo-sub-{i}-{j}")),
+                e,
+                false,
+                cx,
+            )
+        })
+        .collect();
+    row.child(
+        div()
+            .absolute()
+            .left_full()
+            .top(px(-5.0))
+            .child(context_menu(cx).children(items)),
+    )
+    .into_any_element()
 }
 
 impl RepoView {
@@ -1005,11 +1145,55 @@ mod tests {
     fn actions(entries: &[MenuEntry]) -> Vec<&MenuAction> {
         entries
             .iter()
-            .filter_map(|e| match e {
-                MenuEntry::Item { action, .. } => Some(action),
-                MenuEntry::Separator => None,
+            .flat_map(|e| match e {
+                MenuEntry::Item { action, .. } => vec![action],
+                MenuEntry::Submenu { entries, .. } => actions(entries),
+                MenuEntry::Separator => Vec::new(),
             })
             .collect()
+    }
+
+    fn labels(entries: &[MenuEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| match e {
+                MenuEntry::Item { label, .. } => label.clone(),
+                MenuEntry::Submenu { label, entries } => {
+                    format!("{label} ▸ [{}]", labels(entries).join(", "))
+                }
+                MenuEntry::Separator => "—".to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn entries_starting_alike_share_a_submenu_where_the_first_was() {
+        let entry = |label: &str| item(label, MenuAction::Copy(label.to_owned()));
+        let entries = vec![
+            entry("New branch here…"),
+            entry("New tag here…"),
+            entry("Checkout (detached)"),
+            MenuEntry::Separator,
+            entry("Squash into parent…"),
+            entry("Rebase main onto this commit"),
+            entry("Reset main here (soft)"),
+            entry("Reset main here (hard)…"),
+            entry("Newsletter"),
+        ];
+        assert_eq!(
+            labels(&grouped(entries)),
+            [
+                "New ▸ [New branch here…, New tag here…]",
+                "Checkout (detached)",
+                "—",
+                // Alone: left as it is.
+                "Squash into parent…",
+                "Rebase main onto this commit",
+                "Reset ▸ [Reset main here (soft), Reset main here (hard)…]",
+                // Not the word "New".
+                "Newsletter",
+            ]
+        );
     }
 
     #[test]
@@ -1021,7 +1205,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 MenuEntry::Item { label, checked, .. } => Some((label.as_str(), *checked)),
-                MenuEntry::Separator => None,
+                MenuEntry::Separator | MenuEntry::Submenu { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -1294,7 +1478,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|e| match e {
                     MenuEntry::Item { action, .. } => Some(action),
-                    MenuEntry::Separator => None,
+                    MenuEntry::Separator | MenuEntry::Submenu { .. } => None,
                 })
                 .collect::<Vec<_>>()
         };

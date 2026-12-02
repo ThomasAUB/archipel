@@ -240,6 +240,8 @@ pub struct RepoView {
     _name_sub: Subscription,
     /// Open right-click menu and where it was opened.
     menu: Option<(MenuTarget, Point<Pixels>)>,
+    /// The submenu of the right-click menu shown, by row.
+    menu_open_group: Option<usize>,
     /// Shown while a destructive menu action waits for confirmation.
     confirm: Option<Confirm>,
     /// The squash dialog, once the range is checked.
@@ -336,6 +338,7 @@ impl RepoView {
             name_form: None,
             _name_sub: name_sub,
             menu: None,
+            menu_open_group: None,
             confirm: None,
             squash: None,
             reword: None,
