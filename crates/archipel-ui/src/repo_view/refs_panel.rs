@@ -468,6 +468,7 @@ fn render_folder_row(
     base: gpui_kit::Div,
     row: &RefRow,
     collapsed: bool,
+    shown_as: Option<FilterMark>,
     cx: &mut Context<RepoView>,
 ) -> AnyElement {
     let RefRow::Folder {
@@ -481,12 +482,18 @@ fn render_folder_row(
         return base.into_any_element();
     };
     let hover = color(cx, T::BgHover);
+    let group = SharedString::from(format!("ref-row-{i}"));
+    let toggles = shown_as
+        .zip(folder_name(key))
+        .map(|(mark, folder)| render_filter_toggles(i, &folder, mark, group.clone(), cx));
+    let hidden = shown_as.is_some_and(|m| m.hidden);
     let key = key.clone();
     base.id(SharedString::from(format!("ref-{i}")))
+        .group(group)
         .pl(indent(*depth))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
-        .text_color(color(cx, T::FgMuted))
+        .text_color(color(cx, if hidden { T::FgDisabled } else { T::FgMuted }))
         .on_click(cx.listener(move |v, _, _, cx| v.toggle_ref_section(&key, cx)))
         .child(
             div()
@@ -495,7 +502,13 @@ fn render_folder_row(
                 .text_xs()
                 .child(if collapsed { "▸" } else { "▾" }),
         )
-        .child(div().min_w_0().truncate().child(format!("{name}/")))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(format!("{name}/")),
+        )
         .child(
             div()
                 .flex_none()
@@ -515,14 +528,21 @@ fn render_folder_row(
                     .child("●"),
             )
         })
+        .children(toggles)
         .into_any_element()
 }
 
-/// One row of the refs panel; `collapsed` for a header whose section is
-/// collapsed, or a folder that is.
-#[allow(clippy::too_many_arguments)] // one row, everything it shows
-/// How a branch row shows the branch filter: its Mute and Solo toggles,
-/// and whether the graph leaves the branch out.
+/// The branch-filter name of folder row `key` (`LOCAL/feature`,
+/// `REMOTE/origin`): the folder's path in the branches' names, ending
+/// with `/` (`feature/`, `origin/`).
+fn folder_name(key: &str) -> Option<String> {
+    let (_, path) = key.split_once('/')?;
+    Some(format!("{path}/"))
+}
+
+/// How a branch or folder row shows the branch filter: its Mute and Solo
+/// toggles, and whether the graph leaves the branch (all the folder's
+/// branches) out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)] // independent marks
 pub(super) struct FilterMark {
@@ -535,27 +555,32 @@ pub(super) struct FilterMark {
 }
 
 impl FilterMark {
-    /// The mark of `row`, a branch.
+    /// The mark of `row`, a branch or a branch folder.
     fn of_row(filter: &BranchFilter, row: &RefRow) -> Option<Self> {
         match row {
             RefRow::Tip { tip, current, .. } if is_branch(tip) => {
                 Some(Self::of(filter, &tip.name, *current))
+            }
+            RefRow::Folder { key, .. } => {
+                let folder = folder_name(key)?;
+                Some(Self {
+                    muted: filter.is_muted(&folder),
+                    solo: filter.is_solo(&folder),
+                    hidden: filter.hides_folder(&folder),
+                    // The checked-out branch in it still shows (HEAD).
+                    current: false,
+                })
             }
             _ => None,
         }
     }
 
     fn of(filter: &BranchFilter, name: &str, current: bool) -> Self {
-        let solo = filter.is_solo(name);
-        let muted = filter.is_muted(name);
         Self {
-            muted,
-            solo,
-            hidden: if filter.solo.is_some() {
-                !solo
-            } else {
-                muted && !current
-            },
+            muted: filter.is_muted(name),
+            solo: filter.is_solo(name),
+            // HEAD shows the checked-out branch, unless another is solo.
+            hidden: !filter.shows(name) && (filter.solo.is_some() || !current),
             current,
         }
     }
@@ -643,6 +668,8 @@ fn render_filter_toggles(
         .into_any_element()
 }
 
+/// One row of the refs panel; `collapsed` for a header whose section is
+/// collapsed, or a folder that is.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // a row and its marks
 fn render_ref_row(
     i: usize,
@@ -695,7 +722,7 @@ fn render_ref_row(
                 .into_any_element()
         }
         RefRow::Worktree(entry) => super::worktrees::render_worktree_row(i, entry, cx),
-        RefRow::Folder { .. } => render_folder_row(i, base, row, collapsed, cx),
+        RefRow::Folder { .. } => render_folder_row(i, base, row, collapsed, shown_as, cx),
         RefRow::Tip {
             tip,
             current,
@@ -907,6 +934,31 @@ mod tests {
                 _ => String::new(),
             })
             .collect()
+    }
+
+    #[test]
+    fn folder_rows_mute_and_solo_the_branches_under_them() {
+        assert_eq!(
+            folder_name("LOCAL/feature/deep").as_deref(),
+            Some("feature/deep/")
+        );
+        assert_eq!(folder_name("REMOTE/origin").as_deref(), Some("origin/"));
+        let mut filter = BranchFilter::default();
+        filter.toggle_mute("feature/");
+        let folder = |key: &str| RefRow::Folder {
+            key: key.to_owned(),
+            name: String::new(),
+            depth: 0,
+            count: 1,
+            current: false,
+        };
+        let mark = FilterMark::of_row(&filter, &folder("LOCAL/feature")).unwrap();
+        assert!(mark.muted && mark.hidden);
+        let mark = FilterMark::of_row(&filter, &folder("LOCAL/feature/deep")).unwrap();
+        assert!(!mark.muted && mark.hidden);
+        // The checked-out branch under a muted folder still shows (HEAD).
+        assert!(!FilterMark::of(&filter, "feature/x", true).hidden);
+        assert!(FilterMark::of(&filter, "feature/y", false).hidden);
     }
 
     #[test]

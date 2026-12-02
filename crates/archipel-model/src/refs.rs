@@ -55,7 +55,9 @@ pub struct StashEntry {
 
 /// The branches a commit graph walks from: every ref but the muted
 /// branches, or the solo branch only (over the muted ones). Branches are
-/// named as the graph badges name them (`main`, `origin/main`).
+/// named as the graph badges name them (`main`, `origin/main`); a name
+/// ending with `/` is a folder (`feature/`, `origin/`) and stands for
+/// every branch under it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BranchFilter {
@@ -72,19 +74,41 @@ impl BranchFilter {
         self.muted.is_empty() && self.solo.is_none()
     }
 
-    /// Whether branch `name` is muted.
+    /// Whether branch or folder `name` is muted itself.
     #[must_use]
     pub fn is_muted(&self, name: &str) -> bool {
         self.muted.iter().any(|m| m == name)
     }
 
-    /// Whether branch `name` is the solo one.
+    /// Whether branch or folder `name` is the solo one itself.
     #[must_use]
     pub fn is_solo(&self, name: &str) -> bool {
         self.solo.as_deref() == Some(name)
     }
 
-    /// Mutes branch `name`, or shows it again.
+    /// Whether the graph shows branch `name`: it is, or is under, the solo
+    /// branch or folder; else neither it nor a folder it is under is
+    /// muted.
+    #[must_use]
+    pub fn shows(&self, name: &str) -> bool {
+        match &self.solo {
+            Some(solo) => covers(solo, name),
+            None => !self.muted.iter().any(|m| covers(m, name)),
+        }
+    }
+
+    /// Whether the graph leaves out every branch of folder `folder`
+    /// (`feature/`): it is muted or under a muted folder, or the solo
+    /// branch or folder is elsewhere.
+    #[must_use]
+    pub fn hides_folder(&self, folder: &str) -> bool {
+        match &self.solo {
+            Some(solo) => !covers(folder, solo) && !covers(solo, folder),
+            None => self.muted.iter().any(|m| covers(m, folder)),
+        }
+    }
+
+    /// Mutes branch or folder `name`, or shows it again.
     pub fn toggle_mute(&mut self, name: &str) {
         if self.is_muted(name) {
             self.muted.retain(|m| m != name);
@@ -93,7 +117,7 @@ impl BranchFilter {
         }
     }
 
-    /// Shows branch `name` only, or every branch again.
+    /// Shows branch or folder `name` only, or every branch again.
     pub fn toggle_solo(&mut self, name: &str) {
         self.solo = (!self.is_solo(name)).then(|| name.to_owned());
     }
@@ -106,14 +130,14 @@ impl BranchFilter {
     pub fn walked(&self, tips: &[RefTip]) -> Vec<RefTip> {
         let branch = |t: &RefTip| matches!(t.kind, RefKind::LocalBranch | RefKind::RemoteBranch);
         let kept: Vec<RefTip> = match &self.solo {
-            Some(solo) => tips
+            Some(_) => tips
                 .iter()
-                .filter(|t| branch(t) && t.name == *solo)
+                .filter(|t| branch(t) && self.shows(&t.name))
                 .cloned()
                 .collect(),
             None => tips
                 .iter()
-                .filter(|t| !(branch(t) && self.is_muted(&t.name)))
+                .filter(|t| !branch(t) || self.shows(&t.name))
                 .cloned()
                 .collect(),
         };
@@ -122,6 +146,16 @@ impl BranchFilter {
         } else {
             tips.to_vec()
         }
+    }
+}
+
+/// Whether filter entry `entry` (a branch, or a folder ending with `/`)
+/// stands for `name` (a branch, or a folder).
+fn covers(entry: &str, name: &str) -> bool {
+    if entry.ends_with('/') {
+        name.starts_with(entry)
+    } else {
+        name == entry
     }
 }
 
@@ -201,5 +235,42 @@ mod tests {
         // A solo branch that is gone shows everything.
         filter.toggle_solo("gone");
         assert_eq!(filter.walked(&tips), tips);
+    }
+
+    #[test]
+    fn a_folder_mutes_or_solos_every_branch_under_it() {
+        let tips = [
+            tip("HEAD", RefKind::Head, 1),
+            tip("main", RefKind::LocalBranch, 1),
+            tip("feature/a", RefKind::LocalBranch, 2),
+            tip("feature/deep/b", RefKind::LocalBranch, 3),
+            tip("feature-c", RefKind::LocalBranch, 4),
+            tip("origin/main", RefKind::RemoteBranch, 5),
+        ];
+        let mut filter = BranchFilter::default();
+        filter.toggle_mute("feature/");
+        assert_eq!(
+            names(&filter.walked(&tips)),
+            ["HEAD", "main", "feature-c", "origin/main"]
+        );
+        assert!(filter.hides_folder("feature/deep/"));
+        assert!(!filter.hides_folder("origin/"));
+        // Unmuting a branch under a muted folder does not show it: the
+        // folder is muted.
+        assert!(!filter.is_muted("feature/a"));
+        assert!(!filter.shows("feature/a"));
+
+        let mut filter = BranchFilter::default();
+        filter.toggle_solo("feature/");
+        assert_eq!(
+            names(&filter.walked(&tips)),
+            ["feature/a", "feature/deep/b"]
+        );
+        assert!(!filter.hides_folder("feature/deep/"));
+        assert!(filter.hides_folder("origin/"));
+        // A solo branch inside a folder leaves the folder shown.
+        filter.toggle_solo("feature/deep/b");
+        assert!(!filter.hides_folder("feature/"));
+        assert!(filter.shows("feature/deep/b") && !filter.shows("feature/a"));
     }
 }
