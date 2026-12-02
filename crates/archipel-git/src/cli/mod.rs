@@ -5,6 +5,7 @@ mod copy;
 mod file_history;
 mod files;
 mod forecast;
+mod interactive;
 mod read;
 mod runner;
 mod squash;

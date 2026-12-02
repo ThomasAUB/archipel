@@ -615,6 +615,33 @@ pub trait HistoryRewriter: Send + Sync {
     fn reword(&self, repo: &RepoPath, commit: Oid, message: &str) -> Result<Oid, GitError>;
     /// Continues, aborts or skips the operation in progress.
     fn sequence(&self, repo: &RepoPath, action: SequenceAction) -> Result<(), GitError>;
+    /// The commits an interactive rebase from `oldest` works on: those of
+    /// the first-parent history of `HEAD` from `oldest` to `HEAD`, oldest
+    /// first, with their messages. Refused when `oldest` is not in that
+    /// history, or a merge is among them.
+    fn rebase_commits(
+        &self,
+        repo: &RepoPath,
+        oldest: Oid,
+    ) -> Result<Vec<crate::history::RebaseCommit>, GitError> {
+        let _ = (repo, oldest);
+        Err(GitError::Unsupported("interactive rebase"))
+    }
+    /// Rebases the current branch from `oldest` (onto its parent, or from
+    /// the root) with `steps`: each commit of
+    /// [`rebase_commits`](Self::rebase_commits) exactly once, in the new
+    /// order. Local changes are stashed and restored. Stops on a conflict
+    /// as a rebase does: the operation is then in progress
+    /// ([`sequence`](Self::sequence) continues or aborts it).
+    fn interactive_rebase(
+        &self,
+        repo: &RepoPath,
+        oldest: Oid,
+        steps: &[crate::requests::RebaseStep],
+    ) -> Result<(), GitError> {
+        let _ = (repo, oldest, steps);
+        Err(GitError::Unsupported("interactive rebase"))
+    }
 }
 
 /// Forecasts whether bringing a commit into another would conflict, in
