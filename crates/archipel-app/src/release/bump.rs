@@ -139,7 +139,7 @@ fn tokens(pattern: &str) -> Vec<Token<'_>> {
     out
 }
 
-fn has_version(pattern: &str) -> bool {
+pub(super) fn has_version(pattern: &str) -> bool {
     tokens(pattern).iter().any(|t| {
         matches!(
             t,
@@ -163,7 +163,7 @@ fn version_part(placeholder: Placeholder, version: &Version) -> Option<String> {
 
 /// The forms a version is written in, most specific first, with the
 /// pattern text replacing each.
-fn version_forms(version: &Version) -> Vec<(String, &'static str)> {
+pub(super) fn version_forms(version: &Version) -> Vec<(String, &'static str)> {
     let mut forms = vec![(version.to_string(), "{version}")];
     if version.pre.is_none() {
         forms.push((
@@ -180,7 +180,7 @@ fn version_forms(version: &Version) -> Vec<(String, &'static str)> {
 
 /// The byte offsets of `needle` in `hay` that stand alone: not glued to a
 /// longer number (`10.13.1`, `0.13.10`, `0.13.1.2`).
-fn bounded_matches(hay: &str, needle: &str) -> Vec<usize> {
+pub(super) fn bounded_matches(hay: &str, needle: &str) -> Vec<usize> {
     let bytes = hay.as_bytes();
     let digit_at = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
     hay.match_indices(needle)
@@ -211,7 +211,7 @@ fn replace_bounded(hay: &str, needle: &str, with: &str) -> String {
 }
 
 /// `line` with every form of `version` replaced by its placeholders.
-fn substitute_version(line: &str, version: &Version) -> String {
+pub(super) fn substitute_version(line: &str, version: &Version) -> String {
     version_forms(version)
         .iter()
         .fold(line.to_owned(), |l, (form, with)| {
@@ -221,7 +221,7 @@ fn substitute_version(line: &str, version: &Version) -> String {
 
 static DATE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\b\d{4}-\d{2}-\d{2}\b").ok());
 
-fn substitute_date(line: &str) -> String {
+pub(super) fn substitute_date(line: &str) -> String {
     DATE.as_ref().map_or_else(
         || line.to_owned(),
         |re| re.replace_all(line, "{date}").into_owned(),
@@ -291,7 +291,7 @@ fn learn_line(old_line: &str, new_line: &str, old: &Version, new: &Version) -> O
 
 /// The anchor of a line whose nearest non-blank line above is `above`:
 /// that line trimmed, its versions turned into `*`.
-fn anchor_of(above: &str, old: &Version) -> String {
+pub(super) fn anchor_of(above: &str, old: &Version) -> String {
     let trimmed = above.trim();
     version_forms(old)
         .iter()
@@ -472,7 +472,7 @@ fn common_suffix<'a>(a: &'a str, b: &str) -> &'a str {
 /// Merges anchors sharing a namespace into one glob: `name =
 /// "archipel-app"` and `name = "archipel-ui"` → `name = "archipel-*"`.
 /// Anchors without a shared namespace stay as they are.
-fn generalize_anchors(mut anchors: Vec<String>) -> Vec<String> {
+pub(super) fn generalize_anchors(mut anchors: Vec<String>) -> Vec<String> {
     fn flush(group: &mut Vec<String>, prefix: &str, out: &mut Vec<String>) {
         if group.len() > 1 {
             let suffix = group
@@ -527,27 +527,48 @@ fn glob_match(glob: &str, text: &str) -> bool {
     rest.len() >= last.len() && rest.ends_with(last)
 }
 
-/// The commit, among `candidates` (newest first, each with its diff), that
-/// is the best release template for the release of `new` after `old`: the
-/// one with the most rules writing the version. The newest wins a tie;
-/// `None` when no commit writes the version.
-pub fn find_template<'a, T>(
-    candidates: impl IntoIterator<Item = (T, &'a [FileDiff])>,
+/// The rules of a release learned from all its commits (`diffs`, newest
+/// first), which turned `old` into `new`: a bump split over several commits
+/// is covered. Each file is taken from the newest commit writing the
+/// version in it; a commit writing no version teaches nothing. Returns the
+/// rules merged and the indices of the commits they come from.
+#[must_use]
+pub fn learn_from_commits<'a>(
+    diffs: impl IntoIterator<Item = &'a [FileDiff]>,
     old: &Version,
     new: &Version,
-) -> Option<T> {
-    let mut best: Option<(usize, T)> = None;
-    for (id, diff) in candidates {
-        let score = learn_bump_rules(diff, old, new)
+) -> (Learned, Vec<usize>) {
+    let mut out = Learned::default();
+    let mut used = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    for (i, diff) in diffs.into_iter().enumerate() {
+        let learned = learn_bump_rules(diff, old, new);
+        let writes: Vec<&String> = learned
             .rules
             .iter()
-            .filter(|r| has_version(&r.pattern))
-            .count();
-        if score > 0 && best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, id));
+            .filter(|r| has_version(&r.pattern) && !files.contains(&r.file))
+            .map(|r| &r.file)
+            .collect();
+        if writes.is_empty() {
+            continue;
         }
+        let mine: Vec<String> = writes.into_iter().cloned().collect();
+        out.rules
+            .extend(learned.rules.into_iter().filter(|r| mine.contains(&r.file)));
+        out.unmatched.extend(
+            learned
+                .unmatched
+                .into_iter()
+                .filter(|u| !files.contains(&u.file)),
+        );
+        for f in mine {
+            if !files.contains(&f) {
+                files.push(f);
+            }
+        }
+        used.push(i);
     }
-    best.map(|(_, id)| id)
+    (out, used)
 }
 
 /// The commit message pattern of a template's `message`, which released

@@ -3,7 +3,10 @@
 //! the commits, editable, or bumped with a chip); the selected repo's tag,
 //! version bump, commit message and release notes (editable). Release
 //! commits the bump, tags, pushes and creates the forge releases, then the
-//! dialog lists how each repo went.
+//! dialog lists how each repo went. A repo without bump rules shows the
+//! setup of its version bump first ([`setup`]).
+
+mod setup;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,6 +25,7 @@ use gpui_kit::{
     Context, Entity, EventEmitter, KeyDownEvent, SharedString, Subscription, Window, div, px,
 };
 
+use self::setup::Setup;
 use crate::markdown_view::MarkdownDoc;
 use crate::theme::{color, mono_font};
 use crate::widgets::{
@@ -43,6 +47,10 @@ struct Row {
     preview: Option<Result<ReleasePreview, String>>,
     /// Number of the latest preview asked, so an older answer is dropped.
     asked: u64,
+    /// The setup of its version bump.
+    setup: Setup,
+    /// Released with a tag only: its setup was skipped.
+    tag_only: bool,
 }
 
 impl Row {
@@ -151,6 +159,7 @@ impl ReleaseDialog {
                         for i in 0..d.rows_len() {
                             d.refresh_preview(i, window, cx);
                         }
+                        d.ensure_setup(d.selected, window, cx);
                     }
                     Ok(Err(e)) => d.rows = Some(Err(e.to_string())),
                     Err(e) => d.rows = Some(Err(e.to_string())),
@@ -193,6 +202,8 @@ impl ReleaseDialog {
             version,
             preview: None,
             asked: 0,
+            setup: Setup::Closed,
+            tag_only: false,
         }
     }
 
@@ -272,6 +283,7 @@ impl ReleaseDialog {
         self.selected = i;
         self.notes_preview = None;
         self.show_notes(window, cx);
+        self.ensure_setup(i, window, cx);
         cx.notify();
     }
 
@@ -321,12 +333,6 @@ impl ReleaseDialog {
                 forge: (push && self.forge)
                     .then(|| row.candidate.forge.clone().ok())
                     .flatten(),
-                learned: row.candidate.learned_from.is_some().then(|| {
-                    (
-                        row.candidate.rules.clone(),
-                        row.candidate.commit_message.clone(),
-                    )
-                }),
             });
         }
         if plans.is_empty() {
@@ -437,7 +443,7 @@ impl ReleaseDialog {
 
     /// Tag, checks, bump (its diff), commit message, forge and notes of
     /// the selected row.
-    fn render_detail(&self, row: &Row, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn render_detail(&self, i: usize, row: &Row, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let c = &row.candidate;
         let muted = color(cx, T::FgMuted);
         let warn = color(cx, T::StatusWarning);
@@ -471,7 +477,9 @@ impl ReleaseDialog {
                 cx,
             ));
         }
-        out = out.child(field("Bump", Self::render_bump(c, p, cx), cx));
+        let bump =
+            Self::render_setup_state(i, row, cx).unwrap_or_else(|| Self::render_bump(i, c, p, cx));
+        out = out.child(field("Bump", bump, cx));
         if !p.bump.edits.is_empty() {
             out = out.child(field("Commit", div().child(p.commit_message.clone()), cx));
         }
@@ -515,26 +523,16 @@ impl ReleaseDialog {
         }
     }
 
-    /// The bump of the selected row: each file's changed lines, the
-    /// template changes no rule covers, the old version left elsewhere.
+    /// The bump of the selected row, with rules: each file's changed lines
+    /// and the old version left elsewhere (Add rule), then Edit rules….
     fn render_bump(
+        i: usize,
         c: &ReleaseCandidate,
         p: &ReleasePreview,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let muted = color(cx, T::FgMuted);
         let warn = color(cx, T::StatusWarning);
-        if c.rules.is_empty() {
-            return div()
-                .text_color(muted)
-                .child(if c.latest.is_some() {
-                    "No bump rules: tag only (no past bump commit to learn from; \
-                     \"Use as release template\" on a commit sets them)"
-                } else {
-                    "First release: tag only"
-                })
-                .into_any_element();
-        }
         let removed = color(cx, T::DiffDelFg);
         let added = color(cx, T::DiffAddFg);
         let mono = mono_font(cx);
@@ -582,66 +580,56 @@ impl ReleaseDialog {
                     .text_color(warn)
                     .child("The old version is still written here (no rule covers these files):"),
             );
-            out =
-                out.child(
-                    div()
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .flex()
-                        .flex_col()
-                        .children(p.leftovers.iter().map(|(path, l)| {
-                            div().child(format!("{path}:{}  {}", l.line, l.text))
-                        })),
-                );
-        }
-        if let Some(from) = &c.learned_from {
-            out = out.child(div().text_color(muted).child(format!(
-                "Rules learned from {from}, saved to this repo on release"
-            )));
-        }
-        out = out.children(Self::render_unmatched(c, cx));
-        out.into_any_element()
-    }
-
-    /// The template changes no rule covers, for the user to decide.
-    fn render_unmatched(c: &ReleaseCandidate, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
-        if c.unmatched.is_empty() {
-            return None;
-        }
-        let muted = color(cx, T::FgMuted);
-        let warn = color(cx, T::StatusWarning);
-        let removed = color(cx, T::DiffDelFg);
-        let added = color(cx, T::DiffAddFg);
-        let mono = mono_font(cx);
-        let mut out = div().flex().flex_col().gap_1();
-        out = out.child(
-            div()
-                .text_color(warn)
-                .child("Changes of the template no rule covers, left as they are:"),
-        );
-        for u in &c.unmatched {
-            let lines = u
-                .removed
-                .iter()
-                .map(|l| div().text_color(removed).child(format!("- {l}")))
-                .chain(
-                    u.added
-                        .iter()
-                        .map(|l| div().text_color(added).child(format!("+ {l}"))),
-                );
-            out = out.child(div().child(u.file.clone())).child(
+            out = out.child(
                 div()
-                    .font_family(mono.clone())
-                    .text_xs()
                     .flex()
                     .flex_col()
-                    .children(lines),
+                    .children(p.leftovers.iter().enumerate().map(|(k, (path, l))| {
+                        let (file, line) = (path.clone(), l.line);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .child(format!("{path}:{}  {}", l.line, l.text)),
+                            )
+                            .child(
+                                chip(
+                                    SharedString::from(format!("rel-add-rule-{i}-{k}")),
+                                    "Add rule",
+                                    false,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |d, _, window, cx| {
+                                        d.add_rule(i, file.clone(), line, window, cx);
+                                    },
+                                )),
+                            )
+                    })),
             );
         }
-        out = out.child(div().text_color(muted).child(
-            "Add a rule for them under this repo in archipel.toml ([[repo.release_bump]]) to bump them too",
-        ));
-        Some(out)
+        let from = match c.rules_from {
+            Some(archipel_app::RulesScope::Project) => "the project default",
+            _ => "this repo",
+        };
+        out = out.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_color(muted).child(format!("Rules of {from}")))
+                .child(
+                    button(("rel-edit-rules", i), "Edit rules…", cx)
+                        .on_click(cx.listener(move |d, _, window, cx| d.open_setup(i, window, cx))),
+                ),
+        );
+        out.into_any_element()
     }
 
     /// Shows the selected row's notes rendered, or back as text to edit.
@@ -813,7 +801,9 @@ impl ReleaseDialog {
                 .into_any_element(),
             Some(Ok(rows)) => {
                 let list = self.render_rows(rows, cx);
-                let detail = rows.get(self.selected).map(|r| self.render_detail(r, cx));
+                let detail = rows
+                    .get(self.selected)
+                    .map(|r| self.render_detail(self.selected, r, cx));
                 let name = rows
                     .get(self.selected)
                     .map(|r| r.candidate.name.to_uppercase())

@@ -1,7 +1,7 @@
 //! New release… on a real repository (issue #142): the release read from
-//! the tags and commits, bump rules learned from the last bump commit, the
-//! preview, then the release itself (bump commit, tag, push) and the rules
-//! saved to the repo's entry.
+//! the tags and commits, the version bump set up from the last bump commit
+//! and saved to the repo's entry, the preview, then the release itself
+//! (bump commit, tag, push).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -10,7 +10,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use archipel_app::release::Version;
-use archipel_app::{App, ReleasePlan};
+use archipel_app::{App, ReleasePlan, RulesScope};
 use archipel_compose::{AppDirs, Composition, compose};
 use archipel_model::project::RepoEntry;
 use archipel_model::release::{BumpKind, BumpRule};
@@ -111,7 +111,7 @@ impl Env {
 }
 
 #[test]
-fn releases_a_repo_with_rules_learned_from_its_last_bump() {
+fn releases_a_repo_set_up_from_its_last_bump() {
     let e = Env::new();
     e.open();
     let app = e.app();
@@ -123,15 +123,32 @@ fn releases_a_repo_with_rules_learned_from_its_last_bump() {
     assert_eq!(c.commits, ["fix: tidy b", "feat: add b"]);
     // Before 1.0 a feature is a patch.
     assert_eq!(c.suggested.version, Version::parse("0.2.1").unwrap());
-    assert!(
-        c.learned_from
-            .as_deref()
-            .is_some_and(|f| f.ends_with("Bump version to 0.2.0")),
-        "{:?}",
-        c.learned_from
-    );
-    assert_eq!(c.commit_message, "Bump version to {version}");
+    // No rule is guessed at release time: the repo is set up first.
+    assert!(c.rules.is_empty());
+    assert_eq!(c.rules_from, None);
     assert!(c.forge.is_err(), "a local bare remote is on no forge");
+
+    let setup = e.block_on(app.release_setup(c, None)).unwrap();
+    let template = setup.template.as_ref().unwrap();
+    assert_eq!(template.from.len(), 1);
+    assert!(
+        template.from[0].ends_with("Bump version to 0.2.0"),
+        "{:?}",
+        template.from
+    );
+    assert_eq!(setup.message, "Bump version to {version}");
+    assert_eq!(setup.scope, RulesScope::Repo);
+    assert!(setup.rules.iter().all(|(_, on)| *on));
+    // The manifest's version line is the template's rule, not offered again.
+    assert!(setup.lines.is_empty(), "{:?}", setup.lines);
+    assert_eq!(setup.changelog, None);
+    let rules: Vec<BumpRule> = setup.rules.iter().map(|(r, _)| r.clone()).collect();
+    app.save_release_rules(c.repo, rules.clone(), setup.message.clone(), setup.scope)
+        .unwrap();
+    let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
+    assert_eq!(c.rules, rules);
+    assert_eq!(c.rules_from, Some(RulesScope::Repo));
+    assert_eq!(c.commit_message, "Bump version to {version}");
 
     let version = Version::parse("0.3.0").unwrap();
     let preview = e.block_on(app.release_preview(c, &version)).unwrap();
@@ -148,7 +165,6 @@ fn releases_a_repo_with_rules_learned_from_its_last_bump() {
             preview,
             push: true,
             forge: None,
-            learned: Some((c.rules.clone(), c.commit_message.clone())),
         }]))
         .unwrap();
     let released = outcomes[0].result.as_ref().unwrap();
@@ -166,8 +182,7 @@ fn releases_a_repo_with_rules_learned_from_its_last_bump() {
         git(&e.repo, &["rev-parse", "HEAD"])
     );
 
-    // The rules learned were saved to the repo, not the project: the next
-    // release uses them without learning.
+    // The rules were saved to the repo, not the project.
     let saved = e.entry();
     assert_eq!(saved.release_bump, c.rules);
     assert_eq!(
@@ -180,7 +195,7 @@ fn releases_a_repo_with_rules_learned_from_its_last_bump() {
     let again = e.block_on(app.release_candidates(&[])).unwrap();
     assert_eq!(again[0].latest.as_ref().unwrap().0, "v0.3.0");
     assert!(again[0].commits.is_empty());
-    assert_eq!(again[0].learned_from, None);
+    assert_eq!(again[0].rules, c.rules);
 }
 
 #[test]
@@ -223,7 +238,7 @@ fn a_picked_template_warnings_leftovers_and_the_bump_diff() {
     );
 
     let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
-    assert_eq!(c.learned_from, None, "the repo's rules are used");
+    assert_eq!(c.rules_from, Some(RulesScope::Repo));
     assert_eq!(c.rules, learned.rules);
     assert!(
         c.warnings
@@ -251,6 +266,20 @@ fn a_picked_template_warnings_leftovers_and_the_bump_diff() {
     assert_eq!(p.leftovers.len(), 1, "{:?}", p.leftovers);
     assert_eq!(p.leftovers[0].0, "README.md");
     assert_eq!(p.leftovers[0].1.line, 1);
+
+    // Add rule on the copy left: the next preview bumps it too.
+    e.block_on(app.add_release_rule(c, "README.md", 1)).unwrap();
+    let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
+    assert_eq!(c.rules.len(), learned.rules.len() + 1);
+    assert_eq!(
+        c.rules.last().unwrap().pattern,
+        "Install {version} from crates.io"
+    );
+    let p = e
+        .block_on(app.release_preview(c, &Version::parse("0.3.0").unwrap()))
+        .unwrap();
+    assert_eq!(p.bump.edits.len(), 2);
+    assert!(p.leftovers.is_empty(), "{:?}", p.leftovers);
 }
 
 #[test]
@@ -281,7 +310,7 @@ pattern = 'version = "{version}"'
     let app = e.app();
 
     let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
-    assert_eq!(c.learned_from, None);
+    assert_eq!(c.rules_from, Some(RulesScope::Project));
     assert_eq!(
         c.rules,
         [BumpRule {
@@ -295,7 +324,7 @@ pattern = 'version = "{version}"'
 }
 
 #[test]
-fn a_repo_template_wins_over_the_project_rules() {
+fn the_setup_offers_the_repo_template_over_the_project_rules() {
     let e = Env::new();
     std::fs::write(
         e.repo.parent().unwrap().join("archipel.toml"),
@@ -318,7 +347,76 @@ pattern = "{version}"
     let app = e.app();
 
     let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
-    assert!(c.learned_from.is_some(), "learned from its own bump commit");
-    assert_eq!(c.rules[0].file, "Cargo.toml");
-    assert_eq!(c.commit_message, "Bump version to {version}");
+    assert_eq!(c.rules_from, Some(RulesScope::Project));
+    assert_eq!(c.rules[0].file, "version.txt");
+    assert_eq!(c.commit_message, "chore: {version}");
+
+    // The setup keeps the project's rule ticked and offers the template's.
+    let setup = e.block_on(app.release_setup(c, None)).unwrap();
+    assert_eq!(setup.scope, RulesScope::Project);
+    assert_eq!(setup.rules[0], (c.rules[0].clone(), true));
+    assert!(
+        setup.rules[1..]
+            .iter()
+            .any(|(r, on)| r.file == "Cargo.toml" && !on),
+        "{:?}",
+        setup.rules
+    );
+    let mine: Vec<BumpRule> = setup.rules[1..].iter().map(|(r, _)| r.clone()).collect();
+    app.save_release_rules(
+        c.repo,
+        mine.clone(),
+        "release {version}".into(),
+        RulesScope::Repo,
+    )
+    .unwrap();
+    let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
+    assert_eq!(c.rules_from, Some(RulesScope::Repo));
+    assert_eq!(c.rules, mine);
+    assert_eq!(c.commit_message, "release {version}");
+    assert_eq!(
+        app.project_settings().release_bump.len(),
+        1,
+        "the default is kept"
+    );
+}
+
+#[test]
+fn the_setup_offers_the_lines_holding_the_version() {
+    let e = Env::new();
+    // No bump commit between the tags any more (the manifest still holds
+    // 0.2.0), and a changelog.
+    git(&e.repo, &["tag", "-d", "v0.2.0"]);
+    git(&e.repo, &["tag", "-a", "v0.2.0", "-m", "v0.2.0", "HEAD~3"]);
+    write_commit(
+        &e.repo,
+        "CHANGELOG.md",
+        "# Changelog\n\n## 0.2.0 - 2026-01-01\n\n- first\n",
+        "docs: changelog",
+    );
+    e.open();
+    let app = e.app();
+    let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
+    assert!(c.rules.is_empty());
+    let setup = e.block_on(app.release_setup(c, None)).unwrap();
+    assert_eq!(setup.template, None);
+    assert_eq!(setup.version, Some(Version::parse("0.2.0").unwrap()));
+    let manifest_line = setup.lines.iter().find(|l| l.file == "Cargo.toml").unwrap();
+    assert!(manifest_line.suggested);
+    assert_eq!(manifest_line.pattern, "version = \"{version}\"");
+    let log = setup
+        .lines
+        .iter()
+        .find(|l| l.file == "CHANGELOG.md")
+        .unwrap();
+    assert!(!log.suggested, "a changelog's old section is not bumped");
+    let (rule, ticked) = setup.changelog.clone().unwrap();
+    assert!(ticked);
+    assert_eq!(rule.kind, BumpKind::Block);
+    assert_eq!(rule.anchors, ["# Changelog"]);
+    // Add file…: every form of the version.
+    let file = e
+        .block_on(app.release_setup_file(c, "Cargo.toml", &Version::parse("0.2.0").unwrap()))
+        .unwrap();
+    assert_eq!(file.len(), 1);
 }
