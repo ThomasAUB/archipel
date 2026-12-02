@@ -326,7 +326,7 @@ impl RepoView {
         cx: &mut Context<Self>,
     ) {
         if let Some(doc) = self.open_doc()
-            && diff_view::on_key(self, &doc, event, cx)
+            && diff_view::on_key(self, &doc, event, window, cx)
         {
             cx.stop_propagation();
             return;

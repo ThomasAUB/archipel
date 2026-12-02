@@ -117,6 +117,8 @@ pub struct Panel {
     /// Diffs wrap long lines at the view's width instead of scrolling
     /// sideways.
     pub(crate) wrap: bool,
+    /// The find bar of the open diff (`Ctrl+F`), while open: its query.
+    pub(crate) find: Option<Entity<InputState>>,
     /// The whole-file version of the open diff: the diff it is read for,
     /// and it once read.
     pub(crate) full: Option<(Arc<DiffDoc>, Option<Arc<DiffDoc>>)>,
@@ -189,6 +191,7 @@ impl Panel {
             svg_images: false,
             full_file: false,
             wrap: false,
+            find: None,
             full: None,
             ignore: None,
             force_push: Armed::default(),

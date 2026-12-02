@@ -124,11 +124,16 @@ impl QuickEdit {
 
     /// A key for the open diff's text selection (Ctrl+C copies it, Esc
     /// drops it). Whether the key was used.
-    pub fn on_diff_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    pub fn on_diff_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(doc) = self.open_diff.as_ref().and_then(|d| d.doc.clone()) else {
             return false;
         };
-        diff_view::on_key(self, &doc, e, cx)
+        diff_view::on_key(self, &doc, e, window, cx)
     }
 
     /// A key while the dashboard shows: Esc closes the diff, else the
@@ -251,8 +256,10 @@ impl Render for QuickEdit {
             .bg(staging_surface(cx))
             .track_focus(&self.focus)
             // Only Esc from here: ↑ / ↓ belong to the inputs.
-            .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
-                if v.on_diff_key(e, cx) || e.keystroke.key == "escape" && v.on_key("escape", cx) {
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
+                if v.on_diff_key(e, window, cx)
+                    || e.keystroke.key == "escape" && v.on_key("escape", cx)
+                {
                     cx.stop_propagation();
                 }
             }))
