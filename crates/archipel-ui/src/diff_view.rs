@@ -53,6 +53,7 @@ use crate::widgets::{
     button, context_menu, menu_item, popup_at, scroll_list, steady_button, steady_label, unmodified,
 };
 
+mod find;
 mod full;
 mod select;
 
@@ -153,6 +154,8 @@ pub(crate) struct DiffDoc {
     /// Syntax colors, per hunk or gap, computed as its lines are first
     /// shown; `None` for a file shown as plain text.
     colors: Mutex<HashMap<Block, Option<HunkColors>>>,
+    /// The matches of the find bar's query (see [`find`]).
+    found: Mutex<find::Found>,
 }
 
 /// The syntax colors of one hunk, as far as its lines were highlighted.
@@ -347,6 +350,7 @@ impl DiffDoc {
             text: Mutex::default(),
             menu: Mutex::default(),
             colors: Mutex::default(),
+            found: Mutex::default(),
         };
         doc.widest = (0..doc.rows.len())
             .max_by_key(|&row| text_columns(doc.row_text(row)))
@@ -961,12 +965,14 @@ fn render_menu(
 }
 
 /// A key on a view showing the diff `doc`: Ctrl+C copies the selected
-/// text (Ctrl+Shift+C as a patch); Esc closes the right-click menu, else
+/// text (Ctrl+Shift+C as a patch); Ctrl+F opens the find bar, F3 and
+/// Shift+F3 go through its matches; Esc closes the right-click menu, else
 /// drops the selected text. Whether the key was used.
 pub(crate) fn on_key<V: Staging>(
     v: &mut V,
     doc: &Arc<DiffDoc>,
     e: &KeyDownEvent,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> bool {
     // The diff is not shown while its file is edited or merged.
@@ -986,6 +992,14 @@ pub(crate) fn on_key<V: Staging>(
                 return false;
             };
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            true
+        }
+        "f" if (m.control || m.platform) && !m.alt && !m.shift => {
+            find::open(v, window, cx);
+            true
+        }
+        "f3" if v.panel().find.is_some() && !(m.control || m.platform || m.alt) => {
+            doc.step_find(!m.shift);
             true
         }
         "escape" if unmodified(m) => {
@@ -1082,7 +1096,17 @@ fn render_line_row<V: Staging>(
     let text = doc
         .text_selection()
         .on_row(index, doc.row_text(index).len());
-    let (row, layout) = diff_line_row(line, &spans, doc.lineno_width, selected, text, wrap, cx);
+    let marks = doc.find_marks(index);
+    let (row, layout) = diff_line_row(
+        line,
+        &spans,
+        doc.lineno_width,
+        selected,
+        text,
+        &marks,
+        wrap,
+        cx,
+    );
     // A commit's diff edits the file as it is in the working copy.
     let editable = doc.editable(f);
     let row = text_handlers(
@@ -1240,12 +1264,14 @@ fn text_handlers<V: Staging>(
 /// its line break is) drawn over them, and the text's layout. A
 /// `selected` line has its gutter in the accent color. With `wrap` the
 /// text wraps at the row's width, the row growing as tall as it.
+#[allow(clippy::too_many_arguments)] // a line and its marks
 fn diff_line_row(
     line: &DiffLine,
     spans: &[(Range<usize>, T)],
     lineno_width: usize,
     selected: bool,
     text: Option<(Range<usize>, bool)>,
+    marks: &[(Range<usize>, bool)],
     wrap: bool,
     cx: &App,
 ) -> (Div, TextLayout) {
@@ -1268,14 +1294,21 @@ fn diff_line_row(
     let number = |n: Option<u32>| n.map_or_else(String::new, |n| n.to_string());
     // Over the syntax and diff colors, in light and dark themes alike.
     let sel_bg = color(cx, T::Accent).opacity(0.35);
+    // The find bar's matches, the current one stronger.
+    let found = color(cx, T::StatusWarning);
     let range = text.as_ref().map(|(r, _)| r);
     let styled = StyledText::new(line.content.trim_end_matches('\r').to_owned()).with_highlights(
-        select::runs(spans, range)
+        find::with_marks(select::runs(spans, range), marks)
             .into_iter()
-            .map(|(range, token, selected)| {
+            .map(|(range, token, selected, mark)| {
+                let background = if selected {
+                    Some(sel_bg)
+                } else {
+                    mark.map(|current| found.opacity(if current { 0.7 } else { 0.3 }))
+                };
                 let style = HighlightStyle {
                     color: token.map(|t| color(cx, t)),
-                    background_color: selected.then_some(sel_bg),
+                    background_color: background,
                     ..HighlightStyle::default()
                 };
                 (range, style)
@@ -1397,20 +1430,7 @@ pub(crate) fn render_open<V: Staging>(
         .py_1()
         .border_b_1()
         .border_color(color(cx, T::BorderSubtle))
-        .when(deleted, |header| {
-            let del = color(cx, T::DiffDelFg);
-            header.child(
-                div()
-                    .flex_none()
-                    .px_1()
-                    .text_xs()
-                    .text_color(del)
-                    .border_1()
-                    .border_color(del)
-                    .rounded_sm()
-                    .child("deleted"),
-            )
-        })
+        .when(deleted, |header| header.child(deleted_badge(cx)))
         .child(div().flex_1().min_w_0().truncate().child(title.clone()))
         // What comes and goes while working on the file (the line
         // selection, the line endings, the note) right after the title,
@@ -1443,6 +1463,10 @@ pub(crate) fn render_open<V: Staging>(
             )))
         })
         .children(edit_bar);
+    let find_bar = doc
+        .as_ref()
+        .filter(|d| !editing && image.is_none() && !d.rows.is_empty())
+        .and_then(|d| find::render_bar(v, d, cx));
     let body = match (doc, image) {
         _ if editing => file_edit::render_body(v, cx),
         (_, Some(image)) => image.into_any_element(),
@@ -1457,8 +1481,23 @@ pub(crate) fn render_open<V: Staging>(
         .flex_col()
         .overflow_hidden()
         .child(header)
+        .children(find_bar)
         .child(body)
         .into_any_element()
+}
+
+/// The "deleted" badge before the title of a deleted file's diff.
+fn deleted_badge<V>(cx: &mut Context<V>) -> Div {
+    let del = color(cx, T::DiffDelFg);
+    div()
+        .flex_none()
+        .px_1()
+        .text_xs()
+        .text_color(del)
+        .border_1()
+        .border_color(del)
+        .rounded_sm()
+        .child("deleted")
 }
 
 /// A muted note in place of an open diff's lines.

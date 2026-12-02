@@ -192,7 +192,7 @@ impl Workspace {
     pub(super) fn quick_edit_key(
         &mut self,
         e: &KeyDownEvent,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.overlay.is_some() || self.menu.is_some() {
@@ -210,7 +210,7 @@ impl Workspace {
             return false;
         }
         // Ctrl+C / Esc on the open diff's selected text first.
-        if pane.update(cx, |p, cx| p.on_diff_key(e, cx)) {
+        if pane.update(cx, |p, cx| p.on_diff_key(e, window, cx)) {
             cx.stop_propagation();
             return true;
         }

@@ -55,6 +55,7 @@ mod startup;
 mod stats_panel;
 mod syntax;
 mod terminal;
+mod text_find;
 mod theme;
 mod widgets;
 mod windows;
