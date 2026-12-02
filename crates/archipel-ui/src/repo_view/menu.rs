@@ -755,6 +755,7 @@ impl RepoView {
     ) {
         self.menu = Some((target, position));
         self.menu_open_group = None;
+        self.menu_sub_hovered = false;
         cx.notify();
     }
 
@@ -959,6 +960,10 @@ impl RepoView {
             .collect();
         let menu = context_menu(cx)
             .on_mouse_down_out(cx.listener(|v, _, _, cx| {
+                // The open submenu is beside the menu, outside its bounds.
+                if v.menu_open_group.is_some() && v.menu_sub_hovered {
+                    return;
+                }
                 v.menu = None;
                 cx.notify();
             }))
@@ -1055,9 +1060,14 @@ fn render_submenu(
         .collect();
     row.child(
         div()
+            .id(("repo-submenu", i))
             .absolute()
             .left_full()
             .top(px(-5.0))
+            .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
+                v.menu_sub_hovered = *hovered;
+                cx.notify();
+            }))
             .child(context_menu(cx).children(items)),
     )
     .into_any_element()
