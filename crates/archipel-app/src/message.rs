@@ -4,7 +4,6 @@
 //! Extension points: [`TicketPrefixExtractor`] and [`MessageTemplate`]; the
 //! project settings choose the built-ins, a fork can add its own.
 
-use std::collections::HashMap;
 use std::fmt;
 
 use archipel_model::project::{ConventionalCommits, MessageTemplateDef, ProjectSettings};
@@ -416,22 +415,87 @@ pub fn follows_convention<S: AsRef<str>>(subjects: &[S], types: &[String]) -> bo
     streak >= CONVENTION_STREAK || (total >= 3 && conventional * 2 > total)
 }
 
-/// The scopes used in these commit `subjects` (newest first), the most
-/// used first, then the most recent.
-#[must_use]
-pub fn history_scopes<S: AsRef<str>>(subjects: &[S]) -> Vec<String> {
-    let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
-    for (i, s) in subjects.iter().enumerate() {
-        if let Some(scope) = parse_header(s.as_ref()).and_then(|h| h.scope) {
-            let scope = scope.trim();
-            if !scope.is_empty() {
-                counts.entry(scope).or_insert((0, i)).0 += 1;
-            }
+/// The scopes used in the recent history and the files each commit using
+/// one changed, to suggest the scopes that went with the files of a new
+/// commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeHistory {
+    /// The scopes, the most used first, then the most recent; spelled as
+    /// in their most recent use (`UI` and `ui` are one scope).
+    scopes: Vec<String>,
+    /// Each commit with a scope: the scope's index in `scopes` and the
+    /// files it changed.
+    uses: Vec<(usize, Vec<String>)>,
+}
+
+impl ScopeHistory {
+    /// Learns from `commits`, newest first: their subject and the files
+    /// they changed.
+    #[must_use]
+    pub fn new<S: AsRef<str>>(commits: &[(S, Vec<String>)]) -> Self {
+        // (spelling, uses, newest use)
+        let mut found: Vec<(&str, usize, usize)> = Vec::new();
+        let mut uses = Vec::new();
+        for (i, (subject, paths)) in commits.iter().enumerate() {
+            let Some(scope) = parse_header(subject.as_ref())
+                .and_then(|h| h.scope)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let at = found
+                .iter()
+                .position(|(s, ..)| s.eq_ignore_ascii_case(scope))
+                .unwrap_or_else(|| {
+                    found.push((scope, 0, i));
+                    found.len() - 1
+                });
+            found[at].1 += 1;
+            uses.push((at, paths.clone()));
+        }
+        let mut order: Vec<usize> = (0..found.len()).collect();
+        order.sort_by(|&a, &b| {
+            found[b]
+                .1
+                .cmp(&found[a].1)
+                .then(found[a].2.cmp(&found[b].2))
+        });
+        let mut rank = vec![0; found.len()];
+        for (r, &i) in order.iter().enumerate() {
+            rank[i] = r;
+        }
+        Self {
+            scopes: order.iter().map(|&i| found[i].0.to_owned()).collect(),
+            uses: uses.into_iter().map(|(i, p)| (rank[i], p)).collect(),
         }
     }
-    let mut scopes: Vec<_> = counts.into_iter().collect();
-    scopes.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.1.1.cmp(&b.1.1)));
-    scopes.into_iter().map(|(s, _)| s.to_owned()).collect()
+
+    /// The scopes, the most used first, then the most recent.
+    #[must_use]
+    pub fn scopes(&self) -> &[String] {
+        &self.scopes
+    }
+
+    /// How much each scope went with the `changed` files: per commit using
+    /// it, 2 when it changed one of them, else 1 when it changed a file of
+    /// the same module (see [`area`]), else 0.
+    fn affinity(&self, changed: &[String]) -> Vec<usize> {
+        let areas: Vec<&str> = changed.iter().filter_map(|p| area(p)).collect();
+        let mut score = vec![0; self.scopes.len()];
+        for (scope, paths) in &self.uses {
+            if paths.iter().any(|p| changed.contains(p)) {
+                score[*scope] += 2;
+            } else if paths
+                .iter()
+                .filter_map(|p| area(p))
+                .any(|a| areas.contains(&a))
+            {
+                score[*scope] += 1;
+            }
+        }
+        score
+    }
 }
 
 /// Folders that group modules rather than name one.
@@ -451,11 +515,107 @@ const CONTAINERS: &[&str] = &[
     "sources",
 ];
 
+fn is_container(dir: &str) -> bool {
+    CONTAINERS.contains(&dir.to_ascii_lowercase().as_str())
+}
+
+/// The module a file belongs to: its path up to its first folder that is
+/// not a mere container (`crates/archipel-ui` for
+/// `crates/archipel-ui/src/x.rs`); `None` for a file at the root.
+fn area(path: &str) -> Option<&str> {
+    let mut end = 0;
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break; // the file name
+        }
+        end += part.len();
+        if !part.is_empty() && !is_container(part) {
+            return Some(&path[..end]);
+        }
+        end += 1;
+    }
+    None
+}
+
+/// Files at the root of a repo naming its dependencies.
+const DEPENDENCY_FILES: &[&str] = &[
+    "cargo.toml",
+    "cargo.lock",
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lockb",
+    "go.mod",
+    "go.sum",
+    "pyproject.toml",
+    "poetry.lock",
+    "uv.lock",
+    "pipfile",
+    "pipfile.lock",
+    "gemfile",
+    "gemfile.lock",
+    "composer.json",
+    "composer.lock",
+    "flake.lock",
+    "vcpkg.json",
+    "conanfile.txt",
+    "conanfile.py",
+];
+
+/// Files at the root of a repo that build it.
+const BUILD_FILES: &[&str] = &[
+    "build.rs",
+    "makefile",
+    "cmakelists.txt",
+    "justfile",
+    "dockerfile",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "pom.xml",
+    "meson.build",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+];
+
+/// The scope a file at the root of a repo suggests: `deps` for a manifest
+/// or lock file, `build` for a build file, `docs` for a Markdown or text
+/// file (`README.md`, `CHANGELOG`, …).
+fn root_scope(file: &str) -> Option<&'static str> {
+    let lower = file.to_ascii_lowercase();
+    if DEPENDENCY_FILES.contains(&lower.as_str()) || lower.starts_with("requirements") {
+        return Some("deps");
+    }
+    if BUILD_FILES.contains(&lower.as_str()) {
+        return Some("build");
+    }
+    let stem = lower.split('.').next().unwrap_or_default();
+    let doc = [".md", ".rst", ".adoc", ".txt"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+        || ["readme", "changelog", "contributing", "license", "authors"].contains(&stem);
+    doc.then_some("docs")
+}
+
+/// `scope` as spelled in `known`, when it is there in another case.
+fn spelled(scope: &str, known: &[String]) -> String {
+    known
+        .iter()
+        .find(|k| k.eq_ignore_ascii_case(scope))
+        .cloned()
+        .unwrap_or_else(|| scope.to_owned())
+}
+
 /// The scope a changed file suggests: a scope of `known` (used in the
 /// history) naming one of its folders or its file name, else its first
 /// folder that is not a mere container (`crates/`, `src/`, …), without the
 /// repo name prefix (`crates/archipel-ui/src/x.rs` in `archipel`: `ui`). A
-/// file of `.github/` suggests `ci`; a file at the root, nothing.
+/// file of `.github/` suggests `ci`; a file at the root, `deps`, `build`
+/// or `docs` as [`root_scope`] says, else nothing.
 fn path_scope(path: &str, repo_name: &str, known: &[String]) -> Option<String> {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let (file, dirs) = parts.split_last()?;
@@ -468,11 +628,14 @@ fn path_scope(path: &str, repo_name: &str, known: &[String]) -> Option<String> {
         return Some(k.clone());
     }
     if matches!(dirs.first(), Some(&(".github" | ".gitlab" | ".circleci"))) {
-        return Some("ci".to_owned());
+        return Some(spelled("ci", known));
+    }
+    if dirs.is_empty() {
+        return root_scope(file).map(|s| spelled(s, known));
     }
     let dir = dirs
         .iter()
-        .find(|d| !d.starts_with('.') && !CONTAINERS.contains(&d.to_ascii_lowercase().as_str()))?;
+        .find(|d| !d.starts_with('.') && !is_container(d))?;
     let lower = dir.to_ascii_lowercase();
     let repo = repo_name.to_ascii_lowercase();
     let scope = lower
@@ -480,33 +643,54 @@ fn path_scope(path: &str, repo_name: &str, known: &[String]) -> Option<String> {
         .and_then(|r| r.strip_prefix(['-', '_', '.']))
         .filter(|r| !r.is_empty())
         .unwrap_or(&lower);
-    Some(scope.to_owned())
+    Some(spelled(scope, known))
 }
 
-/// Up to `limit` scopes to offer for a commit of the `staged` paths in
-/// the repo `repo_name`: those of the staged files (most files first),
-/// then those of the history (`known`, as [`history_scopes`] lists them).
+/// Up to `limit` scopes to offer for a commit of the `changed` paths (the
+/// staged ones, else all the changes) of type `kind` in the repo
+/// `repo_name`: those of the changed files (most files first), then those
+/// of the `history` that went with these files (see
+/// [`ScopeHistory::affinity`]), the closest first. The history's other
+/// scopes are offered only when nothing else is, the most used first. A
+/// scope repeating the type (`docs(docs)`) is left out; scopes differing
+/// only in case are one.
 #[must_use]
 pub fn suggest_scopes(
-    staged: &[String],
+    changed: &[String],
+    kind: &str,
     repo_name: &str,
-    known: &[String],
+    history: &ScopeHistory,
     limit: usize,
 ) -> Vec<String> {
+    let known = history.scopes();
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, s: &str| {
+        if !s.eq_ignore_ascii_case(kind) && !out.iter().any(|o| o.eq_ignore_ascii_case(s)) {
+            out.push(s.to_owned());
+        }
+    };
     let mut counts: Vec<(String, usize)> = Vec::new();
-    for p in staged {
+    for p in changed {
         if let Some(s) = path_scope(p, repo_name, known) {
-            match counts.iter_mut().find(|(c, _)| *c == s) {
+            match counts.iter_mut().find(|(c, _)| c.eq_ignore_ascii_case(&s)) {
                 Some((_, n)) => *n += 1,
                 None => counts.push((s, 1)),
             }
         }
     }
     counts.sort_by_key(|a| std::cmp::Reverse(a.1)); // stable: first seen first on ties
-    let mut out: Vec<String> = counts.into_iter().map(|(s, _)| s).collect();
-    for k in known {
-        if !out.contains(k) {
-            out.push(k.clone());
+    for (s, _) in &counts {
+        push(&mut out, s);
+    }
+    let affinity = history.affinity(changed);
+    let mut related: Vec<usize> = (0..known.len()).filter(|&i| affinity[i] > 0).collect();
+    related.sort_by_key(|&i| std::cmp::Reverse(affinity[i])); // stable: most used first on ties
+    for i in related {
+        push(&mut out, &known[i]);
+    }
+    if out.is_empty() {
+        for k in known {
+            push(&mut out, k);
         }
     }
     out.truncate(limit);
@@ -676,8 +860,19 @@ mod tests {
 
     #[test]
     fn scopes_come_from_the_history_and_the_staged_paths() {
-        let known = history_scopes(&["feat(ui): a", "fix(app): b", "fix(ui): c", "docs: d"]);
-        assert_eq!(known, vec!["ui", "app"]);
+        let history = ScopeHistory::new(&[
+            (
+                "feat(ui): a",
+                vec!["crates/archipel-ui/src/a.rs".to_owned()],
+            ),
+            (
+                "fix(app): b",
+                vec!["crates/archipel-app/src/b.rs".to_owned()],
+            ),
+            ("fix(UI): c", vec!["crates/archipel-ui/src/c.rs".to_owned()]),
+            ("docs: d", vec!["docs/SPEC.md".to_owned()]),
+        ]);
+        assert_eq!(history.scopes(), ["ui", "app"]);
         let staged = vec![
             "crates/archipel-graph/src/a.rs".to_owned(),
             "crates/archipel-graph/src/b.rs".to_owned(),
@@ -686,14 +881,86 @@ mod tests {
             "README.md".to_owned(),
             "docs/SPEC.md".to_owned(),
         ];
+        // `app` went with none of these files: not offered.
         assert_eq!(
-            suggest_scopes(&staged, "archipel", &known, 6),
-            vec!["graph", "ui", "ci", "docs", "app"]
+            suggest_scopes(&staged, "feat", "archipel", &history, 6),
+            vec!["graph", "docs", "ui", "ci"]
         );
         assert_eq!(
-            suggest_scopes(&staged, "archipel", &known, 2),
-            vec!["graph", "ui"]
+            suggest_scopes(&staged, "feat", "archipel", &history, 2),
+            vec!["graph", "docs"]
         );
+        // A scope repeating the type is left out.
+        assert_eq!(
+            suggest_scopes(&staged, "docs", "archipel", &history, 6),
+            vec!["graph", "ui", "ci"]
+        );
+        // Nothing changed: the history, most used first.
+        assert_eq!(
+            suggest_scopes(&[], "feat", "archipel", &history, 6),
+            vec!["ui", "app"]
+        );
+    }
+
+    #[test]
+    fn history_scopes_that_went_with_the_files_come_first() {
+        let history = ScopeHistory::new(&[
+            (
+                "feat(lint): a",
+                vec!["crates/x-app/src/message.rs".to_owned()],
+            ),
+            (
+                "fix(chips): b",
+                vec!["crates/x-ui/src/conventional.rs".to_owned()],
+            ),
+            (
+                "fix(chips): c",
+                vec!["crates/x-ui/src/conventional.rs".to_owned()],
+            ),
+            (
+                "feat(graph): d",
+                vec!["crates/x-ui/src/graph.rs".to_owned()],
+            ),
+            (
+                "feat(graph): e",
+                vec!["crates/x-ui/src/graph.rs".to_owned()],
+            ),
+            (
+                "feat(graph): f",
+                vec!["crates/x-ui/src/graph.rs".to_owned()],
+            ),
+            ("feat(deps): g", vec!["Cargo.lock".to_owned()]),
+        ]);
+        let staged = vec!["crates/x-ui/src/conventional.rs".to_owned()];
+        // `chips` changed this very file, `graph` only its crate; `lint` and
+        // `deps` neither.
+        assert_eq!(
+            suggest_scopes(&staged, "feat", "x", &history, 6),
+            vec!["ui", "chips", "graph"]
+        );
+        // A history scope is kept in its own case.
+        let history = ScopeHistory::new(&[("fix(UI): a", Vec::<String>::new())]);
+        assert_eq!(
+            suggest_scopes(&staged, "feat", "x", &history, 6),
+            vec!["UI"]
+        );
+    }
+
+    #[test]
+    fn root_files_suggest_deps_build_or_docs() {
+        let history = ScopeHistory::default();
+        let scopes = |files: &[&str]| {
+            let files: Vec<String> = files.iter().map(|&f| f.to_owned()).collect();
+            suggest_scopes(&files, "chore", "x", &history, 6)
+        };
+        assert_eq!(scopes(&["Cargo.lock", "Cargo.toml"]), vec!["deps"]);
+        assert_eq!(scopes(&["requirements-dev.txt"]), vec!["deps"]);
+        assert_eq!(scopes(&["Makefile", "CMakeLists.txt"]), vec!["build"]);
+        assert_eq!(scopes(&["README.md", "LICENSE"]), vec!["docs"]);
+        assert!(scopes(&[".gitignore"]).is_empty());
+        assert_eq!(area("crates/x-ui/src/a.rs"), Some("crates/x-ui"));
+        assert_eq!(area("src/a.rs"), None);
+        assert_eq!(area("Cargo.lock"), None);
     }
 
     #[test]

@@ -543,6 +543,12 @@ impl App {
         self.services.git.history.clone()
     }
 
+    /// Per-commit changed files (run them off the UI thread).
+    #[must_use]
+    pub fn churn_reader(&self) -> Arc<dyn archipel_model::ports::ChurnReader> {
+        self.services.churn.clone()
+    }
+
     /// Diff reads (run them off the UI thread).
     #[must_use]
     pub fn diff_reader(&self) -> Arc<dyn archipel_model::ports::DiffReader> {

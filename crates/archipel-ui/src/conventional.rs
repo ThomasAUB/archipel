@@ -6,9 +6,10 @@
 //! and a click is a personal choice kept in the UI state, never written
 //! to the project file.
 //!
-//! The repo's recent commit subjects tell whether it follows the
-//! convention (`conventional_commits = "auto"`) and which scopes it uses;
-//! they are read off the UI thread when `HEAD` moves and cached per repo.
+//! The repo's recent commits tell whether it follows the convention
+//! (`conventional_commits = "auto"`), which scopes it uses and with which
+//! files; they are read off the UI thread when `HEAD` moves and cached per
+//! repo.
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -16,11 +17,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use archipel_app::Command;
 use archipel_app::message::{
-    self, Lint, clear_type, conventional_enabled, conventional_types, follows_convention,
-    history_scopes, parse_header, set_scope, set_type, suggest_scopes, toggle_breaking,
+    self, Lint, ScopeHistory, clear_type, conventional_enabled, conventional_types,
+    follows_convention, parse_header, set_scope, set_type, suggest_scopes, toggle_breaking,
 };
-use archipel_model::history::WalkOrder;
-use archipel_model::ports::HistoryReader;
+use archipel_model::changes::FileChange;
+use archipel_model::ports::ChurnReader;
 use archipel_model::project::ConventionalCommits;
 use archipel_model::{CancelToken, Oid, RepoPath};
 use archipel_theme::ColorToken as T;
@@ -38,9 +39,12 @@ const RECENT: usize = 100;
 /// Scope chips offered at most.
 const MAX_SCOPES: usize = 6;
 
-/// Recent commit subjects of each repo (newest first), with the `HEAD`
-/// they were read at.
-type Recent = (Head, Arc<Vec<String>>);
+/// A recent commit: its subject and the files it changed.
+type Commit = (String, Vec<String>);
+
+/// Recent commits of each repo (newest first), with the `HEAD` they were
+/// read at.
+type Recent = (Head, Arc<Vec<Commit>>);
 static CACHE: LazyLock<Mutex<HashMap<RepoPath, Recent>>> = LazyLock::new(Mutex::default);
 
 /// The commit `HEAD` resolves to (`None` when unborn).
@@ -63,8 +67,8 @@ pub struct Conventional {
     reading: Option<Head>,
     /// Most recent commits follow the convention.
     detected: bool,
-    /// Scopes used in the recent commits, most used first.
-    scopes: Vec<String>,
+    /// Scopes used in the recent commits and the files they went with.
+    scopes: ScopeHistory,
 }
 
 impl Conventional {
@@ -78,9 +82,10 @@ impl Conventional {
         conventional_enabled(self.mode, self.detected)
     }
 
-    fn learn(&mut self, subjects: &[String]) {
-        self.detected = follows_convention(subjects, &self.types);
-        self.scopes = history_scopes(subjects);
+    fn learn(&mut self, commits: &[Commit]) {
+        let subjects: Vec<&str> = commits.iter().map(|(s, _)| s.as_str()).collect();
+        self.detected = follows_convention(&subjects, &self.types);
+        self.scopes = ScopeHistory::new(commits);
     }
 }
 
@@ -124,26 +129,26 @@ pub fn refresh<V: Staging>(v: &mut V, cx: &mut Context<V>) {
         .ok()
         .and_then(|m| m.get(&path).cloned())
         .filter(|(at, _)| *at == head);
-    if let Some((_, subjects)) = cached {
-        c.learn(&subjects);
+    if let Some((_, commits)) = cached {
+        c.learn(&commits);
         cx.notify();
         return;
     }
-    let history = core.history_reader();
+    let history = core.churn_reader();
     let task = cx.background_spawn(async move {
-        let subjects = recent_subjects(history.as_ref(), &path);
+        let commits = recent_commits(history.as_ref(), &path);
         if let Ok(mut m) = CACHE.lock() {
-            m.insert(path, (head, subjects.clone()));
+            m.insert(path, (head, commits.clone()));
         }
-        subjects
+        commits
     });
     cx.spawn(async move |this, cx| {
-        let subjects = task.await;
+        let commits = task.await;
         let _ = this.update(cx, |v: &mut V, cx| {
             let c = &mut v.panel().conventional;
             // HEAD moved again meanwhile: a newer read is on its way.
             if c.reading == Some(head) {
-                c.learn(&subjects);
+                c.learn(&commits);
                 cx.notify();
             }
         });
@@ -151,16 +156,17 @@ pub fn refresh<V: Staging>(v: &mut V, cx: &mut Context<V>) {
     .detach();
 }
 
-/// The subjects of the [`RECENT`] newest commits of the repo, newest
-/// first (none when it cannot be read).
-fn recent_subjects(history: &dyn HistoryReader, path: &RepoPath) -> Arc<Vec<String>> {
-    let mut oids = Vec::with_capacity(RECENT);
-    let walked = history.walk_topology(
+/// The [`RECENT`] newest commits of `HEAD`'s history, newest first, with
+/// the files they changed (none when it cannot be read): one `git log`.
+fn recent_commits(history: &dyn ChurnReader, path: &RepoPath) -> Arc<Vec<Commit>> {
+    let mut commits = Vec::with_capacity(RECENT);
+    let walked = history.walk_records(
         path,
-        WalkOrder::Date,
-        &mut |node| {
-            oids.push(node.oid);
-            if oids.len() < RECENT {
+        "HEAD",
+        &mut |record| {
+            let files = record.files.into_iter().map(|f| f.path).collect();
+            commits.push((record.subject, files));
+            if commits.len() < RECENT {
                 ControlFlow::Continue(())
             } else {
                 ControlFlow::Break(())
@@ -168,14 +174,11 @@ fn recent_subjects(history: &dyn HistoryReader, path: &RepoPath) -> Arc<Vec<Stri
         },
         &CancelToken::new(),
     );
-    let subjects = match walked.and_then(|()| history.commit_meta(path, &oids)) {
-        Ok(metas) => metas.into_iter().map(|m| m.summary).collect(),
-        Err(e) => {
-            tracing::debug!(error = %e, "recent commits not read");
-            Vec::new()
-        }
-    };
-    Arc::new(subjects)
+    if let Err(e) = walked {
+        tracing::debug!(error = %e, "recent commits not read");
+        commits.clear();
+    }
+    Arc::new(commits)
 }
 
 /// Replaces the commit message with `edit` of it (undoable), the caret
@@ -249,10 +252,12 @@ pub fn render_chips<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
         return div().flex().justify_end().child(mode).into_any_element();
     }
     let text = v.panel().message().read(cx).value().to_string();
-    let staged: Vec<String> = v
-        .changes()
+    // The staged files, else every change: the scopes of the commit to be.
+    let changes = v.changes();
+    let any_staged = changes.iter().any(FileChange::is_staged);
+    let commit_paths: Vec<String> = changes
         .iter()
-        .filter(|c| c.is_staged())
+        .filter(|c| !any_staged || c.is_staged())
         .map(|c| c.path.clone())
         .collect();
     let c = &v.panel().conventional;
@@ -292,17 +297,20 @@ pub fn render_chips<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
                 }))
                 .into_any_element(),
         );
-        let mut offered = suggest_scopes(&staged, &c.repo_name, &c.scopes, MAX_SCOPES);
-        if let Some(s) = h
-            .scope
-            .filter(|s| !s.is_empty() && !offered.iter().any(|o| o == s))
-        {
-            offered.insert(0, s.to_owned());
+        let mut offered =
+            suggest_scopes(&commit_paths, h.kind, &c.repo_name, &c.scopes, MAX_SCOPES);
+        let typed_scope = h.scope.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(s) = typed_scope {
+            // The typed scope, in its own case, in place of the suggestion.
+            match offered.iter().position(|o| o.eq_ignore_ascii_case(s)) {
+                Some(at) => s.clone_into(&mut offered[at]),
+                None => offered.insert(0, s.to_owned()),
+            }
         }
         scopes = offered
             .into_iter()
             .map(|s| {
-                let active = h.scope == Some(s.as_str());
+                let active = typed_scope == Some(s.as_str());
                 let label = format!("({s})");
                 chip(
                     SharedString::from(format!("cc-scope-{s}")),
