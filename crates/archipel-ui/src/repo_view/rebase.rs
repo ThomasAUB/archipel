@@ -1,23 +1,28 @@
-//! Interactive rebase of the current branch from the graph menu: the
-//! commits from the one right-clicked to `HEAD` are read in the background,
-//! then a dialog lists them, newest first as in the graph, each with what
-//! to do with it (pick, reword, squash, fixup, drop) and arrows to move it.
+//! Interactive rebase of the current branch onto a commit or a branch, in
+//! place of the graph (as `GitKraken` does): the commits of `HEAD` the
+//! target lacks are read in the background, then listed newest first as in
+//! the graph, above the commit they go onto. Each one gets what to do with
+//! it (pick, reword, squash, fixup, drop) from its action buttons or a key,
+//! and moves by drag and drop or Alt+↑↓; **Start rebase** runs it.
 
 use archipel_model::Oid;
+use archipel_model::history::RebaseCommit;
 use archipel_model::requests::{RebaseAction, RebaseStep};
 use archipel_ops::OpError;
 use archipel_theme::ColorToken as T;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Entity, KeyDownEvent, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, Context, Entity, FocusHandle, KeyDownEvent, SharedString, Window, div, px,
+};
 
 use crate::keys::fixed_label;
 use crate::theme::{color, mono_font, radius};
-use crate::widgets::{SHORT_OID, button, chip, modal, primary_button};
+use crate::widgets::{SHORT_OID, button, primary_button};
 
 use super::RepoView;
 
-/// What the dialog does with a commit.
+/// What the view does with a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowAction {
     Pick,
@@ -27,18 +32,22 @@ pub(super) enum RowAction {
     Drop,
 }
 
-/// The actions, in the order their buttons show.
-const ACTIONS: [(RowAction, &str); 5] = [
-    (RowAction::Pick, "Pick"),
-    (RowAction::Reword, "Reword"),
-    (RowAction::Squash, "Squash"),
-    (RowAction::Fixup, "Fixup"),
-    (RowAction::Drop, "Drop"),
+/// The actions, in the order their buttons show: name, key, color.
+const ACTIONS: [(RowAction, &str, &str, T); 5] = [
+    (RowAction::Pick, "Pick", "p", T::StatusSuccess),
+    (RowAction::Reword, "Reword", "r", T::Accent),
+    (RowAction::Squash, "Squash", "s", T::StatusWarning),
+    (RowAction::Fixup, "Fixup", "f", T::StatusBehind),
+    (RowAction::Drop, "Drop", "d", T::StatusError),
 ];
 
-/// One commit of the dialog.
+/// Width of an action button.
+const ACTION_WIDTH: f32 = 22.0;
+
+/// One commit of the view.
 pub(super) struct RebaseRow {
     oid: Oid,
+    author: String,
     /// Its message as it is.
     original: String,
     action: RowAction,
@@ -46,13 +55,42 @@ pub(super) struct RebaseRow {
     message: Option<Entity<TextareaState>>,
 }
 
-/// The interactive rebase dialog: the commits from `oldest` to `HEAD`,
+/// The interactive rebase of the current branch onto `onto`: its commits,
 /// oldest first (shown the other way round).
 pub(super) struct RebaseDialog {
-    oldest: Oid,
-    /// The commits in their order before any move, oldest first.
-    original: Vec<Oid>,
+    /// The commit or branch rebased onto, as given to git.
+    onto: String,
+    /// `onto` as shown: the branch, or the commit's short id.
+    onto_label: String,
+    /// The branch rebased.
+    branch: String,
+    /// The commits as read, oldest first.
+    original: Vec<RebaseCommit>,
     rows: Vec<RebaseRow>,
+    /// The selected row (oldest first).
+    selected: usize,
+    focus: FocusHandle,
+}
+
+/// A row dragged to another place: its index, oldest first.
+#[derive(Clone, Copy)]
+struct RowDrag(usize);
+
+/// What follows the mouse while a row is dragged.
+struct RowGhost(SharedString);
+
+impl Render for RowGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(radius(cx))
+            .whitespace_nowrap()
+            .bg(color(cx, T::Accent))
+            .text_color(color(cx, T::AccentFg))
+            .shadow_md()
+            .child(self.0.clone())
+    }
 }
 
 /// The step of a commit with `action`: a reword is a pick with the new
@@ -97,13 +135,43 @@ fn unchanged(steps: &[RebaseStep], original: &[Oid]) -> bool {
             .all(|(s, o)| s.commit == *o && s.action == RebaseAction::Pick && s.message.is_none())
 }
 
+/// `items` with the one at `from` moved to `to`, the others shifted.
+fn moved<X>(mut items: Vec<X>, from: usize, to: usize) -> Vec<X> {
+    if from < items.len() && to < items.len() {
+        let item = items.remove(from);
+        items.insert(to, item);
+    }
+    items
+}
+
 /// The first line of `message`.
 fn summary(message: &str) -> &str {
     message.lines().next().unwrap_or_default()
 }
 
+/// The action key `key` stands for.
+fn action_of_key(key: &str) -> Option<RowAction> {
+    ACTIONS
+        .iter()
+        .find(|(_, _, k, _)| *k == key)
+        .map(|(a, ..)| *a)
+}
+
+fn rows_of(commits: &[RebaseCommit]) -> Vec<RebaseRow> {
+    commits
+        .iter()
+        .map(|c| RebaseRow {
+            oid: c.oid,
+            author: c.author.clone(),
+            original: c.message.clone(),
+            action: RowAction::Pick,
+            message: None,
+        })
+        .collect()
+}
+
 impl RebaseDialog {
-    /// The steps the dialog stands for, oldest first.
+    /// The steps the view stands for, oldest first.
     fn steps(&self, cx: &App) -> Vec<RebaseStep> {
         self.rows
             .iter()
@@ -116,37 +184,38 @@ impl RebaseDialog {
 }
 
 impl RepoView {
-    /// Reads the commits from `oldest` to `HEAD` in the background, then
-    /// opens the dialog; commits that cannot be reworked only set the
-    /// status.
+    /// Reads the commits of `HEAD` that `onto` (a commit or a branch)
+    /// lacks in the background, then shows the interactive rebase in place
+    /// of the graph; when they cannot be reworked, only sets the status.
     pub(super) fn start_rebase(
         &mut self,
-        oldest: Oid,
+        onto: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let actions = self.core.repo_actions().clone();
         let path = self.path.clone();
-        let task = cx.background_spawn(async move { actions.rebase_commits(&path, oldest) });
+        let branch = self.current_branch().unwrap_or("HEAD").to_owned();
+        let onto_label = Oid::from_hex(&onto).map_or_else(|_| onto.clone(), |o| o.short(SHORT_OID));
+        let asked = onto.clone();
+        let task = cx.background_spawn(async move { actions.rebase_commits(&path, &asked) });
         self.status = Some("Interactive rebase…".into());
         cx.spawn_in(window, async move |this, cx| {
             let result: Result<_, OpError> = task.await;
-            let _ = this.update(cx, |v, cx| {
+            let _ = this.update_in(cx, |v, window, cx| {
                 match result {
                     Ok(commits) => {
                         v.status = None;
+                        let focus = cx.focus_handle();
+                        focus.focus(window, cx);
                         v.rebase = Some(RebaseDialog {
-                            oldest,
-                            original: commits.iter().map(|c| c.oid).collect(),
-                            rows: commits
-                                .into_iter()
-                                .map(|c| RebaseRow {
-                                    oid: c.oid,
-                                    original: c.message,
-                                    action: RowAction::Pick,
-                                    message: None,
-                                })
-                                .collect(),
+                            onto,
+                            onto_label,
+                            branch,
+                            rows: rows_of(&commits),
+                            selected: commits.len().saturating_sub(1),
+                            original: commits,
+                            focus,
                         });
                     }
                     Err(e) => v.status = Some(format!("Cannot rebase interactively: {e}")),
@@ -161,6 +230,30 @@ impl RepoView {
     fn close_rebase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.rebase = None;
         self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Puts every commit back as it was read.
+    fn reset_rebase(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.rebase.as_mut() {
+            d.rows = rows_of(&d.original);
+            d.selected = d.rows.len().saturating_sub(1);
+            cx.notify();
+        }
+    }
+
+    /// Selects row `i` (oldest first) and shows its commit in the details
+    /// pane.
+    fn select_rebase_row(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(d) = self.rebase.as_mut() else {
+            return;
+        };
+        let Some(row) = d.rows.get(i) else {
+            return;
+        };
+        d.selected = i;
+        let oid = row.oid;
+        self.jump_to(oid, cx);
         cx.notify();
     }
 
@@ -192,79 +285,192 @@ impl RepoView {
         cx.notify();
     }
 
-    /// Moves row `i` (oldest first) one place newer (`newer`) or older.
-    fn move_rebase_row(&mut self, i: usize, newer: bool, cx: &mut Context<Self>) {
-        let Some(dialog) = self.rebase.as_mut() else {
+    /// Moves row `from` (oldest first) to `to`, the selection following it.
+    fn move_rebase_row(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let Some(d) = self.rebase.as_mut() else {
             return;
         };
-        let j = if newer { i + 1 } else { i.wrapping_sub(1) };
-        if j < dialog.rows.len() {
-            dialog.rows.swap(i, j);
-            cx.notify();
+        if from == to || to >= d.rows.len() {
+            return;
         }
+        d.rows = moved(std::mem::take(&mut d.rows), from, to);
+        d.selected = to;
+        cx.notify();
     }
 
     fn submit_rebase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.rebase.as_ref() else {
+        let Some(d) = self.rebase.as_ref() else {
             return;
         };
-        let steps = dialog.steps(cx);
+        let steps = d.steps(cx);
         if let Some(why) = refusal(&steps) {
             self.status = Some(format!("Cannot rebase: {why}"));
             cx.notify();
             return;
         }
-        let oldest = dialog.oldest;
-        let nothing = unchanged(&steps, &dialog.original);
+        let onto = d.onto.clone();
+        let original: Vec<Oid> = d.original.iter().map(|c| c.oid).collect();
+        // Onto a branch, picking everything in order still moves them.
+        let nothing = unchanged(&steps, &original) && Oid::from_hex(&onto).is_ok();
         self.close_rebase(window, cx);
         if nothing {
             self.status = Some("Interactive rebase: nothing to change".into());
             cx.notify();
             return;
         }
-        let count = steps.len();
-        self.run(
-            format!("Interactive rebase ({count} commits)"),
-            cx,
-            move |a, p, _| a.interactive_rebase(p, oldest, &steps),
-        );
+        let label = format!("Interactive rebase onto {}", d_label(&onto));
+        self.run(label, cx, move |a, p, _| {
+            a.interactive_rebase(p, &onto, &steps)
+        });
     }
 
-    /// Row `i` (oldest first) of the dialog: arrows to move it, what to do
-    /// with it, the commit, and its new message while reworded.
-    fn render_rebase_row(&self, i: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let dialog = self.rebase.as_ref()?;
-        let row = dialog.rows.get(i)?;
-        let newest = i + 1 == dialog.rows.len();
-        let arrow =
-            |id: String, label: &'static str, at_end: bool, newer: bool, cx: &mut Context<Self>| {
-                button(SharedString::from(id), label, cx)
-                    .when(at_end, |b| b.opacity(0.35))
-                    .on_click(cx.listener(move |v, _, _, cx| v.move_rebase_row(i, newer, cx)))
-            };
-        let actions = ACTIONS.map(|(action, label)| {
-            chip(
-                SharedString::from(format!("rebase-{i}-{label}")),
-                label,
-                row.action == action,
-                cx,
-            )
-            .on_click(cx.listener(move |v, _, window, cx| {
-                v.set_rebase_action(i, action, window, cx);
-            }))
+    /// Keys of the view: ↑↓ select, Alt+↑↓ move, P R S F D set the action,
+    /// Ctrl+Enter starts, Esc leaves a message being edited, then cancels.
+    fn on_rebase_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.rebase.as_ref() else {
+            return;
+        };
+        let k = &e.keystroke;
+        let (selected, count, focus) = (d.selected, d.rows.len(), d.focus.clone());
+        let in_view = focus.is_focused(window);
+        let m = k.modifiers;
+        let handled = match k.key.as_str() {
+            "escape" if in_view => {
+                self.close_rebase(window, cx);
+                true
+            }
+            "escape" => {
+                focus.focus(window, cx);
+                true
+            }
+            "enter" if m.control || m.platform => {
+                self.submit_rebase(window, cx);
+                true
+            }
+            // Newer is up, as in the graph.
+            "up" | "down" if in_view => {
+                let newer = k.key == "up";
+                let to = if newer {
+                    (selected + 1).min(count.saturating_sub(1))
+                } else {
+                    selected.saturating_sub(1)
+                };
+                if m.alt {
+                    self.move_rebase_row(selected, to, cx);
+                } else {
+                    self.select_rebase_row(to, cx);
+                }
+                true
+            }
+            key if in_view && !m.control && !m.alt && !m.platform => match action_of_key(key) {
+                Some(action) => {
+                    self.set_rebase_action(selected, action, window, cx);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The action buttons of row `i`, the one it has filled with its color.
+    fn render_rebase_actions(
+        i: usize,
+        current: RowAction,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let buttons = ACTIONS.map(|(action, name, key, token)| {
+            let tint = color(cx, token);
+            let on = current == action;
+            div()
+                .id(SharedString::from(format!("rebase-{i}-{name}")))
+                .w(px(ACTION_WIDTH))
+                .h(px(ACTION_WIDTH))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius(cx))
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .border_1()
+                .border_color(tint.opacity(if on { 1.0 } else { 0.35 }))
+                .when(on, |d| d.bg(tint.opacity(0.25)))
+                .text_color(if on { tint } else { tint.opacity(0.6) })
+                .hover(move |s| s.bg(tint.opacity(0.15)))
+                .tooltip(move |_, cx| {
+                    crate::widgets::TextTooltip::view(
+                        &[format!("{name} ({})", key.to_uppercase())],
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    cx.stop_propagation();
+                    v.select_rebase_row(i, cx);
+                    v.set_rebase_action(i, action, window, cx);
+                }))
+                .child(key.to_uppercase())
         });
+        div().flex().flex_none().gap_1().children(buttons)
+    }
+
+    /// Row `i` (oldest first): drag handle, actions, commit, author, and
+    /// its new message while reworded.
+    fn render_rebase_row(&self, i: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.rebase.as_ref()?;
+        let row = d.rows.get(i)?;
+        let selected = d.selected == i;
+        let title: SharedString = summary(&row.original).to_owned().into();
+        let melded = matches!(row.action, RowAction::Squash | RowAction::Fixup);
         let text = match row.action {
             RowAction::Drop => T::FgSubtle,
             RowAction::Squash | RowAction::Fixup => T::FgMuted,
             RowAction::Pick | RowAction::Reword => T::FgDefault,
         };
+        let accent = color(cx, T::Accent);
+        let ghost = title.clone();
         let line = div()
+            .id(SharedString::from(format!("rebase-row-{i}")))
             .flex()
             .items_center()
-            .gap_2()
-            .child(arrow(format!("rebase-up-{i}"), "↑", newest, true, cx))
-            .child(arrow(format!("rebase-down-{i}"), "↓", i == 0, false, cx))
-            .child(div().flex().flex_none().gap_1().children(actions))
+            .gap_3()
+            .px_3()
+            .py_1()
+            .rounded(radius(cx))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(color(cx, T::BgSelected)))
+            .when(!selected, |d| d.hover(|s| s.bg(color(cx, T::BgHover))))
+            .on_click(cx.listener(move |v, _, window, cx| {
+                if let Some(d) = v.rebase.as_ref() {
+                    d.focus.clone().focus(window, cx);
+                }
+                v.select_rebase_row(i, cx);
+            }))
+            .on_drag(RowDrag(i), move |_, _, _, cx| {
+                cx.new(|_| RowGhost(ghost.clone()))
+            })
+            .drag_over::<RowDrag>(move |s, d, _, _| {
+                // Dropped here, it takes this row's place: above it when it
+                // comes from below.
+                if d.0 < i {
+                    s.border_t_2().border_color(accent)
+                } else {
+                    s.border_b_2().border_color(accent)
+                }
+            })
+            .on_drop(cx.listener(move |v, d: &RowDrag, _, cx| {
+                v.move_rebase_row(d.0, i, cx);
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(color(cx, T::FgSubtle))
+                    .child("⠿"),
+            )
+            .child(Self::render_rebase_actions(i, row.action, cx))
             .child(
                 div()
                     .flex_none()
@@ -275,11 +481,24 @@ impl RepoView {
             )
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_color(color(cx, text))
+                    .when(melded, Styled::pl_4)
                     .when(row.action == RowAction::Drop, Styled::line_through)
-                    .child(summary(&row.original).to_owned()),
+                    .child(if melded {
+                        format!("↳ {title}")
+                    } else {
+                        title.to_string()
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(color(cx, T::FgMuted))
+                    .child(row.author.clone()),
             );
         Some(
             div()
@@ -287,87 +506,136 @@ impl RepoView {
                 .flex_col()
                 .gap_1()
                 .child(line)
-                .children(
-                    row.message
-                        .as_ref()
-                        .map(|m| div().pl(px(64.0)).child(Textarea::new(m))),
-                )
+                .children(row.message.as_ref().map(|m| {
+                    div()
+                        .pl(px(ACTION_WIDTH * 5.0 + 64.0))
+                        .pr_3()
+                        .pb_1()
+                        .child(Textarea::new(m))
+                }))
                 .into_any_element(),
         )
     }
 
-    /// The interactive rebase dialog: the commits, newest first, then
-    /// Rebase / Cancel.
+    /// The commit rebased onto, under the rows.
+    fn render_rebase_base(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.rebase.as_ref()?;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1()
+                .text_color(color(cx, T::FgMuted))
+                .child(div().flex_none().child("●"))
+                .child(format!("onto {}", d.onto_label))
+                .into_any_element(),
+        )
+    }
+
+    /// The interactive rebase, in place of the graph: a header, the
+    /// commits newest first above the one they go onto, and Reset /
+    /// Cancel / Start rebase.
     pub(super) fn render_rebase(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let dialog = self.rebase.as_ref()?;
-        let count = dialog.rows.len();
-        let title = format!(
-            "Interactive rebase: {count} commits, from {} to HEAD",
-            dialog.oldest.short(SHORT_OID)
-        );
-        let rows: Vec<AnyElement> = (0..count)
-            .rev()
-            .filter_map(|i| self.render_rebase_row(i, cx))
-            .collect();
-        let body = div()
-            .id("rebase-dialog")
-            .occlude()
-            .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
-                let k = &e.keystroke;
-                if k.key == "escape" {
-                    cx.stop_propagation();
-                    v.close_rebase(window, cx);
-                } else if k.key == "enter" && (k.modifiers.control || k.modifiers.platform) {
-                    cx.stop_propagation();
-                    v.submit_rebase(window, cx);
-                }
-            }))
-            .w(px(820.0))
+        let d = self.rebase.as_ref()?;
+        let count = d.rows.len();
+        let focus = d.focus.clone();
+        let header = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
-            .bg(color(cx, T::BgElevated))
-            .border_1()
-            .border_color(color(cx, T::Border))
-            .rounded(radius(cx))
-            .shadow_lg()
-            .child(title)
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(color(cx, T::BorderSubtle))
             .child(
                 div()
-                    .id("rebase-rows")
-                    .max_h(px(440.0))
-                    .overflow_y_scroll()
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(rows),
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Interactive rebase"),
+                    )
+                    .child(div().text_color(color(cx, T::FgMuted)).child(format!(
+                        "{} onto {} · {count} commits",
+                        d.branch, d.onto_label
+                    ))),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(color(cx, T::FgMuted))
                     .child(format!(
-                        "Newest on top, as in the graph; the arrows move a commit. Squash and                  Fixup meld a commit into the one below it (Squash keeps both messages,                  Fixup only the one below). Local changes are set aside and restored. On                  a conflict the rebase stops: resolve it, then Continue or Abort. Commits                  already pushed then need a force push. {} rebases.",
+                        "Newest on top, as in the graph. P R S F D: pick, reword, squash or \
+                         fixup into the commit below, drop. Drag a row, or Alt+↑↓, to move it. \
+                         Local changes are set aside and restored; a conflict stops the rebase \
+                         (resolve it, then Continue or Abort). Commits already pushed then \
+                         need a force push. {} starts.",
                         fixed_label("ctrl-enter")
                     )),
+            );
+        let mut rows: Vec<AnyElement> = (0..count)
+            .rev()
+            .filter_map(|i| self.render_rebase_row(i, cx))
+            .collect();
+        rows.extend(self.render_rebase_base(cx));
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(color(cx, T::BorderSubtle))
+            .child(
+                button("rebase-reset", "Reset", cx)
+                    .on_click(cx.listener(|v, _, _, cx| v.reset_rebase(cx))),
             )
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        button("rebase-cancel", "Cancel", cx)
-                            .on_click(cx.listener(|v, _, window, cx| v.close_rebase(window, cx))),
-                    )
-                    .child(
-                        primary_button("rebase-ok", "Rebase", cx)
-                            .on_click(cx.listener(|v, _, window, cx| v.submit_rebase(window, cx))),
-                    ),
+                button("rebase-cancel", "Cancel", cx)
+                    .on_click(cx.listener(|v, _, window, cx| v.close_rebase(window, cx))),
+            )
+            .child(
+                primary_button("rebase-ok", "Start rebase", cx)
+                    .on_click(cx.listener(|v, _, window, cx| v.submit_rebase(window, cx))),
             );
-        Some(modal(body, cx))
+        Some(
+            div()
+                .id("rebase-view")
+                .track_focus(&focus)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .bg(color(cx, T::BgPanel))
+                .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
+                    v.on_rebase_key(e, window, cx);
+                }))
+                .child(header)
+                .child(
+                    div()
+                        .id("rebase-rows")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(rows),
+                )
+                .child(footer)
+                .into_any_element(),
+        )
     }
+}
+
+/// `onto` as named in the status line: a commit by its short id.
+fn d_label(onto: &str) -> String {
+    Oid::from_hex(onto).map_or_else(|_| onto.to_owned(), |o| o.short(SHORT_OID))
 }
 
 #[cfg(test)]
@@ -380,22 +648,10 @@ mod tests {
 
     #[test]
     fn a_reword_is_a_pick_with_its_new_message_when_it_changed() {
-        let step = to_step(
-            oid(1),
-            RowAction::Reword,
-            "old
-",
-            Some("new".into()),
-        );
+        let step = to_step(oid(1), RowAction::Reword, "old\n", Some("new".into()));
         assert_eq!(step.action, RebaseAction::Pick);
         assert_eq!(step.message.as_deref(), Some("new"));
-        let same = to_step(
-            oid(1),
-            RowAction::Reword,
-            "old
-",
-            Some("old".into()),
-        );
+        let same = to_step(oid(1), RowAction::Reword, "old\n", Some("old".into()));
         assert_eq!(same.message, None);
         let drop = to_step(oid(1), RowAction::Drop, "old", None);
         assert_eq!(drop.action, RebaseAction::Drop);
@@ -425,5 +681,23 @@ mod tests {
             &[step(1, RowAction::Pick), step(2, RowAction::Drop)],
             &original
         ));
+    }
+
+    #[test]
+    fn a_dropped_row_takes_the_place_of_the_one_it_lands_on() {
+        assert_eq!(moved(vec!['a', 'b', 'c'], 2, 0), ['c', 'a', 'b']);
+        assert_eq!(moved(vec!['a', 'b', 'c'], 0, 2), ['b', 'c', 'a']);
+        assert_eq!(moved(vec!['a', 'b', 'c'], 1, 1), ['a', 'b', 'c']);
+        assert_eq!(moved(vec!['a', 'b', 'c'], 0, 9), ['a', 'b', 'c']);
+    }
+
+    #[test]
+    fn letters_pick_the_actions() {
+        assert_eq!(action_of_key("p"), Some(RowAction::Pick));
+        assert_eq!(action_of_key("r"), Some(RowAction::Reword));
+        assert_eq!(action_of_key("s"), Some(RowAction::Squash));
+        assert_eq!(action_of_key("f"), Some(RowAction::Fixup));
+        assert_eq!(action_of_key("d"), Some(RowAction::Drop));
+        assert_eq!(action_of_key("x"), None);
     }
 }

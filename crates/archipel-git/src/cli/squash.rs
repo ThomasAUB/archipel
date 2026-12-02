@@ -26,7 +26,7 @@ pub(super) struct Link {
 /// What a commit is recreated with.
 pub(super) struct Recorded {
     tree: String,
-    author_name: String,
+    pub(super) author_name: String,
     author_email: String,
     author_date: String,
     pub(super) message: String,

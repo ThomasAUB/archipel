@@ -1,5 +1,6 @@
-//! Interactive rebase of the current branch: the commits from one of its
-//! commits to `HEAD`, reordered, reworded, squashed, fixed up or dropped.
+//! Interactive rebase of the current branch onto a commit or a branch: the
+//! commits of `HEAD` that the target lacks, reordered, reworded, squashed,
+//! fixed up or dropped, then replayed on the target.
 //!
 //! A real `git rebase -i`, so a step that conflicts stops it like any
 //! rebase (continued, skipped or aborted with `sequence`). Archipel writes
@@ -14,6 +15,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use archipel_model::history::RebaseCommit;
+use archipel_model::ports::RefReader as _;
 use archipel_model::requests::{RebaseAction, RebaseStep};
 use archipel_model::{GitError, Oid, RepoPath};
 
@@ -29,28 +31,80 @@ const WORK_DIR: &str = "archipel-rebase";
 const AMEND: &str = "exec git commit --amend --allow-empty --no-verify --quiet -F";
 
 impl GitCli {
+    /// The commit `onto` names, and the commits of `HEAD` it lacks, oldest
+    /// first: those `git rebase -i <onto>` lists (merges, and commits whose
+    /// changes `onto` already has, left out).
+    fn rebase_plan(&self, repo: &RepoPath, onto: &str) -> Result<(Oid, Vec<Oid>), GitError> {
+        if GitDirs::locate(repo.as_path())?.in_progress().is_some() {
+            return Err(refuse("finish or abort the operation in progress first"));
+        }
+        let head = self
+            .resolve(repo, "HEAD")?
+            .ok_or_else(|| refuse("HEAD has no commit"))?;
+        let base = self
+            .resolve(repo, onto)?
+            .ok_or_else(|| refuse(format!("{onto} is not a commit")))?;
+        let read = |args: &[&str], range: String| {
+            self.runner
+                .run(
+                    Cmd::new(repo.as_path(), CmdKind::Read, args)
+                        .arg("--end-of-options")
+                        .arg(range),
+                )
+                .map(|out| out.stdout_text())
+        };
+        let merges = read(
+            &["rev-list", "--min-parents=2", "--max-count=1"],
+            format!("{}..{}", base.to_hex(), head.to_hex()),
+        )?;
+        if let Some(merge) = merges.lines().find(|l| !l.is_empty()) {
+            return Err(refuse(format!(
+                "{} is a merge: an interactive rebase cannot rework a history with merges",
+                merge.get(..8).unwrap_or(merge)
+            )));
+        }
+        let listed = read(
+            &[
+                "rev-list",
+                "--reverse",
+                "--topo-order",
+                "--right-only",
+                "--cherry-pick",
+                "--no-merges",
+            ],
+            format!("{}...{}", base.to_hex(), head.to_hex()),
+        )?;
+        let commits = listed
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                Oid::from_hex(l).map_err(|_| GitError::Parse {
+                    what: "git rev-list",
+                    detail: l.to_owned(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if commits.is_empty() {
+            return Err(refuse(format!(
+                "nothing to rebase: {onto} already has every commit of HEAD"
+            )));
+        }
+        Ok((base, commits))
+    }
+
     pub(super) fn rebase_commits_impl(
         &self,
         repo: &RepoPath,
-        oldest: Oid,
+        onto: &str,
     ) -> Result<Vec<RebaseCommit>, GitError> {
-        // A range of one commit is never refused for a merge: the whole
-        // chain, checked below, is `oldest` then what comes after it.
-        let plan = self.squash_plan(repo, oldest, oldest)?;
-        let chain: Vec<_> = plan.squashed.into_iter().chain(plan.after).collect();
-        if let Some(merge) = chain.iter().find(|l| l.parents.len() > 1) {
-            return Err(refuse(format!(
-                "{} is a merge: an interactive rebase cannot rework a history with merges",
-                merge.oid.short(8)
-            )));
-        }
-        let oids: Vec<Oid> = chain.iter().map(|l| l.oid).collect();
+        let (_, oids) = self.rebase_plan(repo, onto)?;
         let recorded = self.recorded(repo, &oids)?;
         Ok(oids
             .into_iter()
             .zip(recorded)
             .map(|(oid, r)| RebaseCommit {
                 oid,
+                author: r.author_name,
                 message: r.message,
             })
             .collect())
@@ -59,11 +113,11 @@ impl GitCli {
     pub(super) fn interactive_rebase_impl(
         &self,
         repo: &RepoPath,
-        oldest: Oid,
+        onto: &str,
         steps: &[RebaseStep],
     ) -> Result<(), GitError> {
-        let commits = self.rebase_commits_impl(repo, oldest)?;
-        check_steps(&commits, steps)?;
+        let (base, oids) = self.rebase_plan(repo, onto)?;
+        check_steps(&oids, steps)?;
         let dirs = GitDirs::locate(repo.as_path())?;
         let git_dir = if dirs.git_dir.is_absolute() {
             dirs.git_dir
@@ -80,7 +134,6 @@ impl GitCli {
         })?;
         let todo_path = work.join("todo");
         std::fs::write(&todo_path, todo).map_err(|e| io_error(&todo_path, &e))?;
-        let base = self.parents(repo, oldest)?.first().map(Oid::to_hex);
         // git runs the sequence editor through its shell, on its todo
         // file: ours replaces it.
         let cmd = Cmd::new(
@@ -91,19 +144,17 @@ impl GitCli {
         .env(
             "GIT_SEQUENCE_EDITOR",
             format!("cp {}", sh_quote(&todo_path)),
-        );
-        let cmd = match base {
-            Some(base) => cmd.arg("--end-of-options").arg(base),
-            None => cmd.arg("--root"),
-        };
+        )
+        .arg("--end-of-options")
+        .arg(base.to_hex());
         self.runner.run(cmd).map(drop)
     }
 }
 
 /// Checks `steps` against `commits`: each commit exactly once, something
 /// before a squash or fixup to meld it into, no empty message.
-fn check_steps(commits: &[RebaseCommit], steps: &[RebaseStep]) -> Result<(), GitError> {
-    let known: HashSet<Oid> = commits.iter().map(|c| c.oid).collect();
+fn check_steps(commits: &[Oid], steps: &[RebaseStep]) -> Result<(), GitError> {
+    let known: HashSet<Oid> = commits.iter().copied().collect();
     let mut seen = HashSet::new();
     for step in steps {
         if !known.contains(&step.commit) {
@@ -194,13 +245,8 @@ mod tests {
         }
     }
 
-    fn commits(ns: &[u8]) -> Vec<RebaseCommit> {
-        ns.iter()
-            .map(|&n| RebaseCommit {
-                oid: oid(n),
-                message: format!("commit {n}"),
-            })
-            .collect()
+    fn commits(ns: &[u8]) -> Vec<Oid> {
+        ns.iter().map(|&n| oid(n)).collect()
     }
 
     #[test]

@@ -27,11 +27,14 @@ pub struct SquashPreview {
     pub message: String,
 }
 
-/// A commit an interactive rebase can rework: its id and full message.
+/// A commit an interactive rebase can rework: its id, author and full
+/// message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RebaseCommit {
     /// Commit id.
     pub oid: Oid,
+    /// Author name.
+    pub author: String,
     /// Full message.
     pub message: String,
 }

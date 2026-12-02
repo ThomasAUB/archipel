@@ -615,20 +615,20 @@ pub trait HistoryRewriter: Send + Sync {
     fn reword(&self, repo: &RepoPath, commit: Oid, message: &str) -> Result<Oid, GitError>;
     /// Continues, aborts or skips the operation in progress.
     fn sequence(&self, repo: &RepoPath, action: SequenceAction) -> Result<(), GitError>;
-    /// The commits an interactive rebase from `oldest` works on: those of
-    /// the first-parent history of `HEAD` from `oldest` to `HEAD`, oldest
-    /// first, with their messages. Refused when `oldest` is not in that
-    /// history, or a merge is among them.
+    /// The commits an interactive rebase of the current branch onto `onto`
+    /// (a commit or a branch) works on: those of `HEAD` that `onto` lacks,
+    /// oldest first, as `git rebase -i` lists them (commits whose changes
+    /// `onto` already has left out). Refused when a merge is among them, or
+    /// there are none.
     fn rebase_commits(
         &self,
         repo: &RepoPath,
-        oldest: Oid,
+        onto: &str,
     ) -> Result<Vec<crate::history::RebaseCommit>, GitError> {
-        let _ = (repo, oldest);
+        let _ = (repo, onto);
         Err(GitError::Unsupported("interactive rebase"))
     }
-    /// Rebases the current branch from `oldest` (onto its parent, or from
-    /// the root) with `steps`: each commit of
+    /// Rebases the current branch onto `onto` with `steps`: each commit of
     /// [`rebase_commits`](Self::rebase_commits) exactly once, in the new
     /// order. Local changes are stashed and restored. Stops on a conflict
     /// as a rebase does: the operation is then in progress
@@ -636,10 +636,10 @@ pub trait HistoryRewriter: Send + Sync {
     fn interactive_rebase(
         &self,
         repo: &RepoPath,
-        oldest: Oid,
+        onto: &str,
         steps: &[crate::requests::RebaseStep],
     ) -> Result<(), GitError> {
-        let _ = (repo, oldest, steps);
+        let _ = (repo, onto, steps);
         Err(GitError::Unsupported("interactive rebase"))
     }
 }
