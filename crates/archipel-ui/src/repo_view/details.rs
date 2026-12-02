@@ -12,7 +12,9 @@ use archipel_theme::ColorToken as T;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClickEvent, Context, SharedString, div, px, uniform_list};
+use gpui_kit::{
+    AnyElement, ClickEvent, ClipboardItem, Context, SharedString, div, px, uniform_list,
+};
 
 use crate::diff_view::DiffDoc;
 use crate::staging::{self};
@@ -145,10 +147,8 @@ impl RepoView {
         }
         el = el.child(
             div()
-                .text_xs()
-                .font_family(mono_font(cx))
-                .text_color(color(cx, T::FgSubtle))
-                .child(oid.to_hex()),
+                .flex()
+                .child(copy_sha("details-sha", oid, oid.to_hex(), cx)),
         );
         Self::render_diff_details(el, &oid.to_hex(), doc, cx)
     }
@@ -181,13 +181,12 @@ impl RepoView {
                         .text_color(color(cx, T::FgMuted))
                         .child(label),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(mono_font(cx))
-                        .text_color(color(cx, T::FgSubtle))
-                        .child(oid.short(SHORT_OID)),
-                )
+                .child(copy_sha(
+                    SharedString::from(format!("compare-sha-{label}")),
+                    oid,
+                    oid.short(SHORT_OID),
+                    cx,
+                ))
                 .child(div().truncate().child(summary))
         };
         let (old_summary, new_summary) = (summary(older), summary(newer));
@@ -377,6 +376,32 @@ impl RepoView {
             })
             .into_any_element()
     }
+}
+
+/// `text`, a commit's SHA shown in the details pane: a click copies the
+/// full SHA of `oid` to the clipboard.
+fn copy_sha(
+    id: impl Into<gpui_kit::ElementId>,
+    oid: Oid,
+    text: String,
+    cx: &mut Context<RepoView>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hover = color(cx, T::FgDefault);
+    div()
+        .id(id)
+        .flex_none()
+        .text_xs()
+        .font_family(mono_font(cx))
+        .text_color(color(cx, T::FgSubtle))
+        .cursor_pointer()
+        .hover(move |s| s.text_color(hover).underline())
+        .on_click(cx.listener(move |v, _, _, cx| {
+            let sha = oid.to_hex();
+            cx.write_to_clipboard(ClipboardItem::new_string(sha.clone()));
+            v.status = Some(format!("Copied {sha}"));
+            cx.notify();
+        }))
+        .child(text)
 }
 
 /// Message of a stash without the `On <branch>: ` Git prefixes to the
