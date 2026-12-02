@@ -310,16 +310,40 @@ fn learns_and_inserts_a_changelog_block() {
 }
 
 #[test]
-fn finds_the_template_among_commits() {
+fn learns_from_every_commit_of_a_release() {
     let bump = parse_diff(D224256);
-    let feature = parse_diff("diff --git a/README.md b/README.md\n@@ -1,1 +1,1 @@\n-a\n+b\n");
-    let (old, new) = (v("0.13.1"), v("0.14.0"));
-    let candidates = [("feature", feature.as_slice()), ("bump", bump.as_slice())];
-    assert_eq!(find_template(candidates, &old, &new), Some("bump"));
-    assert_eq!(
-        find_template([("feature", feature.as_slice())], &old, &new),
-        None
+    let feature = parse_diff(
+        "diff --git a/README.md b/README.md
+@@ -1,1 +1,1 @@
+-a
++b
+",
     );
+    let changelog = parse_diff(
+        "diff --git a/version.txt b/version.txt
+@@ -1,1 +1,1 @@
+-0.13.1
++0.14.0
+",
+    );
+    let (old, new) = (v("0.13.1"), v("0.14.0"));
+    let alone = learn_bump_rules(&bump, &old, &new);
+    // Newest first: the version file bumped apart, a feature, the manifests.
+    let (learned, used) = learn_from_commits(
+        [changelog.as_slice(), feature.as_slice(), bump.as_slice()],
+        &old,
+        &new,
+    );
+    assert_eq!(used, [0, 2]);
+    assert_eq!(learned.rules.len(), alone.rules.len() + 1);
+    assert_eq!(learned.rules[0].file, "version.txt");
+    assert_eq!(learned.rules[0].pattern, "{version}");
+    // A file written again by an older commit is taken from the newest.
+    let (twice, used) = learn_from_commits([bump.as_slice(), bump.as_slice()], &old, &new);
+    assert_eq!(used, [0]);
+    assert_eq!(twice.rules, alone.rules);
+    let (none, used) = learn_from_commits([feature.as_slice()], &old, &new);
+    assert!(none.rules.is_empty() && used.is_empty());
 }
 
 #[test]

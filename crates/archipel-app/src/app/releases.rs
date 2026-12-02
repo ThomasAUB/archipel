@@ -4,11 +4,12 @@
 //! the bump commit, annotated tag and push of every repo as one undoable
 //! batch, then the forge release of each repo that was pushed.
 //!
-//! Each repo uses its own bump rules (`[[repo.release_bump]]`) when it has
-//! some; otherwise it learns them from its last bump commit (the release
-//! template), and the rules learned are saved to its entry once a release
-//! used them; with no template either, the project's rules
-//! (`[[settings.release_bump]]`) are the default.
+//! A release only uses saved bump rules: the repo's own
+//! (`[[repo.release_bump]]`), else the project's (`[[settings.release_bump]]`).
+//! A repo without rules is set up first ([`App::release_setup`]): the rules
+//! learned from its past bump commits (the release template) and the lines
+//! of its files holding the version, for the user to tick and save
+//! ([`App::save_release_rules`]).
 
 use std::collections::HashMap;
 
@@ -16,19 +17,22 @@ use archipel_model::diff::FileDiff;
 use archipel_model::forge::{CiState, ForgeKind, ForgeRepo, ReleaseDraft, ReleaseRef};
 use archipel_model::ports::DiffReader;
 use archipel_model::project::{ConventionalCommits, ProjectSettings, RepoEntry};
-use archipel_model::release::BumpRule;
+use archipel_model::release::{BumpKind, BumpRule};
 use archipel_model::{CancelToken, Oid, RepoId, RepoPath, RepoSummary, Timestamp};
 use archipel_ops::batch::BatchTarget;
-use archipel_ops::{GitPorts, OpClass, OpError, OpHandle, OpSpec, PushState, Released};
+use archipel_ops::{
+    GitPorts, OpClass, OpError, OpHandle, OpSpec, PushState, Released, RepoActions,
+};
 
 use super::forge_flow::{forge_repo, upstream_remote};
 use super::{App, AppError, AppEvent, Session, lock};
 use crate::forge::BranchCi;
 use crate::message::{conventional_types, follows_convention};
 use crate::release::bump::{
-    BumpContext, BumpEdits, Leftover, Unmatched, bump_edits, find_template, learn_bump_rules,
+    BumpContext, BumpEdits, Leftover, Unmatched, bump_edits, learn_bump_rules, learn_from_commits,
     leftover_hits, message_template, template_versions,
 };
+use crate::release::setup::{SetupLine, changelog_rule, rules_from_lines, setup_lines};
 use crate::release::{
     LinkStyle, NextVersion, NotesOptions, RepoLinks, Version, forge_release_draft, iso_date,
     latest_release, notes_frame, release_notes, split_tag, suggest_version, tag_format,
@@ -42,7 +46,58 @@ const CONVENTION_SAMPLE: usize = 50;
 
 /// Most commits searched for the release template, below the latest
 /// release.
-const MAX_TEMPLATE_COMMITS: usize = 20;
+const MAX_TEMPLATE_COMMITS: usize = 100;
+
+/// Most lines holding the version read by the setup, and most files.
+const MAX_SETUP_HITS: usize = 2000;
+const MAX_SETUP_FILES: usize = 80;
+
+/// The changelogs the setup looks for, at the repo's root.
+const CHANGELOGS: &[&str] = &["CHANGELOG.md", "CHANGES.md", "HISTORY.md", "CHANGELOG"];
+
+/// Where a repo's bump rules are saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RulesScope {
+    /// The repo's entry (`[[repo.release_bump]]`).
+    Repo,
+    /// The project's default (`[[settings.release_bump]]`).
+    Project,
+}
+
+/// The rules learned from a repo's past bump commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseTemplate {
+    /// The rules, merged across the commits.
+    pub rules: Vec<BumpRule>,
+    /// Their changes no rule covers.
+    pub unmatched: Vec<Unmatched>,
+    /// The bump commit message pattern, from the newest of them.
+    pub message: String,
+    /// The commits learned from (short id and summary), newest first.
+    pub from: Vec<String>,
+}
+
+/// What [`App::release_setup`] offers for a repo's version bump.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseSetup {
+    /// The rules to tick: the saved ones, then those learned not saved yet;
+    /// `true` when ticked at first.
+    pub rules: Vec<(BumpRule, bool)>,
+    /// What they were learned from, if anything was.
+    pub template: Option<ReleaseTemplate>,
+    /// The version searched in the files.
+    pub version: Option<Version>,
+    /// The lines holding it no rule above writes.
+    pub lines: Vec<SetupLine>,
+    /// More lines than the search reads.
+    pub truncated: bool,
+    /// The changelog section offered, and whether ticked at first.
+    pub changelog: Option<(BumpRule, bool)>,
+    /// The bump commit message.
+    pub message: String,
+    /// Where to save, at first: where the rules come from.
+    pub scope: RulesScope,
+}
 
 /// What releasing one repo would be.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,13 +122,10 @@ pub struct ReleaseCandidate {
     pub truncated: bool,
     /// The version suggested from the commits.
     pub suggested: NextVersion,
-    /// The bump rules applied.
+    /// The bump rules applied (none: set them up first, or tag only).
     pub rules: Vec<BumpRule>,
-    /// Set when `rules` were learned now from this commit (short id and
-    /// summary), the repo having none of its own.
-    pub learned_from: Option<String>,
-    /// The changes of that commit no rule covers, for the user to decide.
-    pub unmatched: Vec<Unmatched>,
+    /// Where `rules` come from; `None` when there are none.
+    pub rules_from: Option<RulesScope>,
     /// What deserves a look before releasing, without blocking it: commits
     /// not pushed yet, uncommitted changes, CI not green.
     pub warnings: Vec<String>,
@@ -138,10 +190,6 @@ pub struct ReleasePlan {
     pub push: bool,
     /// Create the forge release here, once pushed.
     pub forge: Option<ForgeRepo>,
-    /// The bump rules and commit message learned from the repo's release
-    /// template ([`ReleaseCandidate::learned_from`]), saved to its entry
-    /// once released.
-    pub learned: Option<(Vec<BumpRule>, String)>,
 }
 
 /// How releasing one repo went.
@@ -211,14 +259,6 @@ pub fn release_summary(outcomes: &[ReleaseOutcome]) -> String {
     } else {
         parts.join(" · ")
     }
-}
-
-/// What a repo learned from its release template.
-struct Learned {
-    rules: Vec<BumpRule>,
-    unmatched: Vec<Unmatched>,
-    message: Option<String>,
-    from: String,
 }
 
 /// A repo row as the release reads it.
@@ -297,9 +337,9 @@ fn previous_release<'a>(tags: &'a [String], format: &str, latest: &Version) -> O
     tags.iter().map(String::as_str).find(|t| *t == tag)
 }
 
-/// Learns the bump rules from the bump commit of the `latest` release:
-/// among the commits between the release before it and its tag, the one
-/// writing the version the most.
+/// Learns the bump rules of the `latest` release from the commits between
+/// the release before it and its tag (merged: a bump split over several
+/// commits is covered).
 fn learn(
     git: &GitPorts,
     diffs: &dyn DiffReader,
@@ -308,7 +348,7 @@ fn learn(
     format: &str,
     latest: &(String, Version),
     cancel: &CancelToken,
-) -> Result<Option<Learned>, OpError> {
+) -> Result<Option<ReleaseTemplate>, OpError> {
     let names: Vec<String> = tags.iter().map(|(n, _)| n.clone()).collect();
     let oid_of = |name: &str| tags.iter().find(|(n, _)| n == name).map(|(_, o)| *o);
     let Some(latest_oid) = oid_of(&latest.0) else {
@@ -327,31 +367,34 @@ fn learn(
         MAX_TEMPLATE_COMMITS,
         cancel,
     )?;
-    let mut candidates: Vec<(usize, Vec<FileDiff>)> = Vec::new();
-    for (i, commit) in commits.iter().enumerate() {
-        candidates.push((i, diffs.commit_diff(path, commit.meta.oid)?));
-    }
-    let found = find_template(
-        candidates.iter().map(|(i, d)| (*i, d.as_slice())),
-        &old,
-        &latest.1,
-    );
-    Ok(found.map(|i| {
-        let commit = &commits[i];
-        let learned = learn_bump_rules(&candidates[i].1, &old, &latest.1);
-        Learned {
-            rules: learned.rules,
-            unmatched: learned.unmatched,
-            message: Some(message_template(&commit.message, &latest.1)),
-            from: format!("{} {}", commit.meta.oid.short(7), commit.meta.summary),
+    let mut candidates: Vec<Vec<FileDiff>> = Vec::new();
+    for commit in &commits {
+        if cancel.is_cancelled() {
+            return Err(OpError::Cancelled);
         }
+        candidates.push(diffs.commit_diff(path, commit.meta.oid)?);
+    }
+    let (learned, used) = learn_from_commits(candidates.iter().map(Vec::as_slice), &old, &latest.1);
+    let Some(&newest) = used.first() else {
+        return Ok(None);
+    };
+    Ok(Some(ReleaseTemplate {
+        rules: learned.rules,
+        unmatched: learned.unmatched,
+        message: message_template(&commits[newest].message, &latest.1),
+        from: used
+            .iter()
+            .map(|&i| {
+                let c = &commits[i];
+                format!("{} {}", c.meta.oid.short(7), c.meta.summary)
+            })
+            .collect(),
     }))
 }
 
 /// Reads what releasing the repo at `path` would be (blocking).
 fn read_candidate(
     git: &GitPorts,
-    diffs: &dyn DiffReader,
     settings: &ProjectSettings,
     target: Target,
     path: &RepoPath,
@@ -414,22 +457,16 @@ fn read_candidate(
         },
     };
     let suggested = suggest_version(latest.as_ref().map(|(_, v)| v), &commits, conventional);
-    // The repo's rules, else the ones its release template teaches, else
-    // the project's.
-    let learned = match &latest {
-        Some(latest) if own.rules.is_empty() => {
-            learn(git, diffs, path, &tags, &format, latest, cancel)?
-        }
-        _ => None,
-    };
-    let (rules, learned_from, learned_message, unmatched) = match learned {
-        Some(l) if !l.rules.is_empty() => (l.rules, Some(l.from), l.message, l.unmatched),
-        _ if !own.rules.is_empty() => (own.rules, None, None, Vec::new()),
-        _ => (settings.release_bump.clone(), None, None, Vec::new()),
+    // The repo's rules, else the project's: never guessed here.
+    let (rules, rules_from) = if !own.rules.is_empty() {
+        (own.rules, Some(RulesScope::Repo))
+    } else if !settings.release_bump.is_empty() {
+        (settings.release_bump.clone(), Some(RulesScope::Project))
+    } else {
+        (Vec::new(), None)
     };
     let commit_message = own
         .message
-        .or(learned_message)
         .or_else(|| settings.release_commit_message.clone())
         .unwrap_or_else(|| crate::release::DEFAULT_COMMIT_MESSAGE.to_owned());
     Ok(ReleaseCandidate {
@@ -444,12 +481,99 @@ fn read_candidate(
         truncated,
         suggested,
         rules,
-        learned_from,
-        unmatched,
+        rules_from,
         warnings: target_warnings(&summary, &ci),
         commit_message,
         forge,
         blocked,
+    })
+}
+
+/// Reads what [`App::release_setup`] offers (blocking).
+fn read_setup(
+    a: &RepoActions,
+    p: &RepoPath,
+    cancel: &CancelToken,
+    diffs: &dyn DiffReader,
+    c: &ReleaseCandidate,
+    version: Option<Version>,
+) -> Result<ReleaseSetup, OpError> {
+    let git = a.ports();
+    let template = match &c.latest {
+        Some(latest) => {
+            let tags: Vec<(String, Oid)> = git
+                .refs
+                .tags(p)?
+                .into_iter()
+                .map(|t| (t.name, t.target))
+                .collect();
+            learn(git, diffs, p, &tags, &c.tag_format, latest, cancel)?
+        }
+        None => None,
+    };
+    let mut rules: Vec<(BumpRule, bool)> = c.rules.iter().map(|r| (r.clone(), true)).collect();
+    let fresh = c.rules.is_empty();
+    for r in template.iter().flat_map(|t| &t.rules) {
+        if !c.rules.contains(r) {
+            rules.push((r.clone(), fresh));
+        }
+    }
+    let (mut lines, mut truncated) = (Vec::new(), false);
+    if let Some(v) = &version {
+        let hits = git.tree.search_text(p, &v.to_string(), MAX_SETUP_HITS)?;
+        truncated = hits.len() >= MAX_SETUP_HITS;
+        let mut files: Vec<&str> = Vec::new();
+        for (file, _, _) in &hits {
+            if !files.contains(&file.as_str()) {
+                files.push(file);
+            }
+        }
+        truncated |= files.len() > MAX_SETUP_FILES;
+        for file in files.into_iter().take(MAX_SETUP_FILES) {
+            let Ok(bytes) = a.read_file(p, file) else {
+                continue;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            lines.extend(setup_lines(file, text, v, false).into_iter().filter(|l| {
+                !rules.iter().any(|(r, _)| {
+                    r.file == l.file && (r.pattern == l.pattern || r.kind == BumpKind::Block)
+                })
+            }));
+        }
+    }
+    // A file with a rule ticked: its other lines stay unticked
+    // (a dependency at the same version, most likely).
+    for l in &mut lines {
+        if rules.iter().any(|(r, on)| *on && r.file == l.file) {
+            l.suggested = false;
+        }
+    }
+    let has_block = rules.iter().any(|(r, _)| r.kind == BumpKind::Block);
+    let changelog = if has_block {
+        None
+    } else {
+        CHANGELOGS.iter().find_map(|f| {
+            let bytes = a.read_file(p, f).ok()?;
+            let text = String::from_utf8(bytes).ok()?;
+            let old = c.latest.as_ref().map(|(_, v)| v);
+            Some((changelog_rule(f, Some(&text), old), fresh))
+        })
+    };
+    let message = match &template {
+        Some(t) if fresh => t.message.clone(),
+        _ => c.commit_message.clone(),
+    };
+    Ok(ReleaseSetup {
+        rules,
+        template,
+        version,
+        lines,
+        truncated,
+        changelog,
+        message,
+        scope: c.rules_from.unwrap_or(RulesScope::Repo),
     })
 }
 
@@ -492,7 +616,6 @@ impl App {
         for row in rows {
             let git = self.services.git.clone();
             let forge = self.services.forge.clone();
-            let diffs = self.services.diffs.clone();
             let links = self.ext.forges.clone();
             let settings = settings.clone();
             let preferred = upstream_remote(&row);
@@ -509,7 +632,6 @@ impl App {
                     .map_err(|e| e.to_string());
                 read_candidate(
                     &git,
-                    diffs.as_ref(),
                     &settings,
                     Target {
                         repo,
@@ -668,9 +790,7 @@ impl App {
     }
 
     /// Releases every repo of `plans` as one batch (undoable while local),
-    /// then creates the forge release of each repo pushed. The bump rules
-    /// a repo learned from its template ([`ReleasePlan::learned`]) are
-    /// saved to its entry once it is released, when it has none yet.
+    /// then creates the forge release of each repo pushed.
     pub async fn release(&self, plans: Vec<ReleasePlan>) -> Result<Vec<ReleaseOutcome>, AppError> {
         if plans.is_empty() {
             return Err(AppError::InvalidInput("no repository to release".into()));
@@ -738,13 +858,6 @@ impl App {
             outcomes[i].forge = Some(handle.wait().await.map_err(|e| e.to_string()));
         }
 
-        for (plan, outcome) in plans.iter().zip(&outcomes) {
-            if let Some(learned) = &plan.learned
-                && outcome.result.is_ok()
-            {
-                self.save_learned_rules(plan.repo, learned.clone())?;
-            }
-        }
         for o in &outcomes {
             self.refresh_repo(o.repo);
         }
@@ -817,24 +930,135 @@ impl App {
         })
     }
 
-    /// Saves the bump `rules` and commit `message` `repo` learned from its
-    /// release template to its entry, unless it has rules by now.
-    fn save_learned_rules(
+    /// What to offer for setting up the version bump of `candidate`: its
+    /// rules and those learned from its past bump commits, the lines of its
+    /// files holding `version` (its latest release's when `None`), and its
+    /// changelog section. Nothing is saved.
+    pub async fn release_setup(
+        &self,
+        candidate: &ReleaseCandidate,
+        version: Option<Version>,
+    ) -> Result<ReleaseSetup, AppError> {
+        let c = candidate.clone();
+        let diffs = self.services.diffs.clone();
+        let version = version.or_else(|| c.latest.as_ref().map(|(_, v)| v.clone()));
+        Ok(self
+            .submit_repo_job(
+                &candidate.path,
+                OpClass::Read,
+                format!("Read the release setup of {}", candidate.name),
+                move |a, p, op| read_setup(a, p, op.cancel(), diffs.as_ref(), &c, version),
+            )
+            .wait()
+            .await?)
+    }
+
+    /// The lines of `file` in `candidate`'s repo holding `version` in any
+    /// of its forms (`1.2.3`, `1_2_3`, `1.2`): Add file… of the setup.
+    pub async fn release_setup_file(
+        &self,
+        candidate: &ReleaseCandidate,
+        file: &str,
+        version: &Version,
+    ) -> Result<Vec<SetupLine>, AppError> {
+        let file = file.trim().replace('\\', "/");
+        let version = version.clone();
+        Ok(self
+            .submit_repo_job(
+                &candidate.path,
+                OpClass::Read,
+                format!("Read {file}"),
+                move |a, p, _| {
+                    let bytes = a.read_file(p, &file)?;
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|_| OpError::Refused(format!("{file} is not text")))?;
+                    Ok(setup_lines(&file, text, &version, true))
+                },
+            )
+            .wait()
+            .await?)
+    }
+
+    /// Saves the bump `rules` and commit `message` of `repo` to `scope`:
+    /// its entry, or the project's default (the repo's own rules then
+    /// cleared, so the default applies to it).
+    pub fn save_release_rules(
         &self,
         repo: RepoId,
-        (rules, message): (Vec<BumpRule>, String),
+        rules: Vec<BumpRule>,
+        message: String,
+        scope: RulesScope,
     ) -> Result<(), AppError> {
+        let count = rules.len();
         self.edit_definition(|s| {
-            let entry = release_entry(s, repo)?;
-            if !entry.release_bump.is_empty() {
-                return None;
-            }
-            entry.release_bump = rules;
-            if entry.release_commit_message.is_none() {
-                entry.release_commit_message = Some(message);
+            match scope {
+                RulesScope::Repo => {
+                    let entry = release_entry(s, repo)?;
+                    entry.release_bump = rules;
+                    entry.release_commit_message = Some(message);
+                }
+                RulesScope::Project => {
+                    if let Some(entry) = release_entry(s, repo) {
+                        entry.release_bump.clear();
+                        entry.release_commit_message = None;
+                    }
+                    s.def.settings.release_bump = rules;
+                    s.def.settings.release_commit_message = Some(message);
+                }
             }
             Some(())
-        })?;
+        })?
+        .ok_or_else(|| AppError::NotFound("the repository in the project file".into()))?;
+        let to = match scope {
+            RulesScope::Repo => "this repo",
+            RulesScope::Project => "the project default",
+        };
+        self.emit(AppEvent::Notice(format!(
+            "Version bump: {count} rules saved to {to}"
+        )));
         Ok(())
+    }
+
+    /// Adds a rule bumping line `line` of `file` (a copy of the old version
+    /// the bump left) to `candidate`'s rules, where they are saved (its
+    /// entry when it has none).
+    pub async fn add_release_rule(
+        &self,
+        candidate: &ReleaseCandidate,
+        file: &str,
+        line: usize,
+    ) -> Result<(), AppError> {
+        let Some((_, old)) = candidate.latest.clone() else {
+            return Err(AppError::InvalidInput("no release yet".into()));
+        };
+        let path = file.to_owned();
+        let found = self
+            .submit_repo_job(
+                &candidate.path,
+                OpClass::Read,
+                format!("Read {file}"),
+                move |a, p, _| {
+                    let bytes = a.read_file(p, &path)?;
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    Ok(setup_lines(&path, &text, &old, false)
+                        .into_iter()
+                        .find(|l| l.line == line))
+                },
+            )
+            .wait()
+            .await?;
+        let Some(found) = found else {
+            return Err(AppError::InvalidInput(format!(
+                "{file}:{line} no longer holds the version"
+            )));
+        };
+        let mut rules = candidate.rules.clone();
+        rules.extend(rules_from_lines([&found]));
+        self.save_release_rules(
+            candidate.repo,
+            rules,
+            candidate.commit_message.clone(),
+            candidate.rules_from.unwrap_or(RulesScope::Repo),
+        )
     }
 }

@@ -117,7 +117,6 @@ fn plan_all(app: &archipel_app::App, rt: &tokio::runtime::Handle) -> Vec<Release
                 preview,
                 push: true,
                 forge: Some(forge_repo),
-                learned: None,
             }
         })
         .collect()
