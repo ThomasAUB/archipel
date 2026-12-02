@@ -736,7 +736,11 @@ fn range_diff_holds_its_oldest_commit() {
     let third = Oid::from_hex(&repo.commit_all("add c").unwrap()).unwrap();
     let paths = |oldest, newest| -> Vec<String> {
         let mut p: Vec<String> = cli
-            .range_diff(&path, oldest, newest)
+            .range_diff(
+                &path,
+                archipel_model::ports::RangeStart::ParentOf(oldest),
+                newest,
+            )
             .unwrap()
             .into_iter()
             .filter_map(|f| f.new_path)
@@ -748,6 +752,14 @@ fn range_diff_holds_its_oldest_commit() {
     assert_eq!(paths(third, third), ["c.txt"]);
     // From a root commit: from the empty tree.
     assert_eq!(paths(root, second), ["a.txt", "b.txt"]);
+    // Between two commits: without the oldest one's changes.
+    let between: Vec<String> = cli
+        .range_diff(&path, archipel_model::ports::RangeStart::At(second), third)
+        .unwrap()
+        .into_iter()
+        .filter_map(|f| f.new_path)
+        .collect();
+    assert_eq!(between, ["c.txt"]);
 }
 
 #[test]

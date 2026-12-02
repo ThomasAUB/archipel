@@ -37,7 +37,7 @@ use archipel_graph::HistoryView;
 use archipel_model::changes::FileChange;
 use archipel_model::forge::PullRequestStatus;
 use archipel_model::history::CommitMeta;
-use archipel_model::ports::DiffSide;
+use archipel_model::ports::{DiffSide, RangeStart};
 use archipel_model::refs::StashEntry;
 use archipel_model::submodule::SubmoduleInfo;
 use archipel_model::{Oid, RepoPath};
@@ -86,8 +86,8 @@ enum OpenDiff {
 /// The commits whose changes the diff of a multi-selection holds
 /// (`DiffReader::range_commits`), marked in the graph.
 struct CompareCommits {
-    /// The ends of the multi-selection they are for: oldest, newest.
-    pair: (Oid, Oid),
+    /// The diff they are for: its start, its newest commit.
+    pair: (RangeStart, Oid),
     /// Commits the diff applies.
     applied: HashSet<Oid>,
     /// Commits the diff takes back (on the oldest's line, not the newest's).
@@ -101,7 +101,7 @@ struct DiffReturn {
     multi: BTreeMap<u32, Oid>,
     stash_selected: Option<Oid>,
     details: Option<(Oid, Arc<DiffDoc>)>,
-    compare: Option<(Oid, Oid, Arc<DiffDoc>)>,
+    compare: Option<(RangeStart, Oid, Arc<DiffDoc>)>,
     message: Option<(Oid, SharedString)>,
     /// The file browser's mode and open file, while **Files** is on.
     browser: Option<(file_history::FileMode, Option<String>)>,
@@ -201,6 +201,8 @@ pub struct RepoView {
     /// Commits selected together (Ctrl+click, Shift+click), by graph row,
     /// `selected` among them; empty when only `selected` is.
     multi: BTreeMap<u32, Oid>,
+    /// `multi` was selected with Shift+click (a range), not Ctrl+click.
+    multi_span: bool,
     /// The uncommitted-changes row at the top of the graph is selected.
     wip_selected: bool,
     /// The HEAD commit the uncommitted-changes row is linked to, once found.
@@ -214,7 +216,7 @@ pub struct RepoView {
     details: Option<(Oid, Arc<DiffDoc>)>,
     /// Diff of a multi-selection: oldest, newest, and the changes of the
     /// commits from the oldest to the newest, both included.
-    compare: Option<(Oid, Oid, Arc<DiffDoc>)>,
+    compare: Option<(RangeStart, Oid, Arc<DiffDoc>)>,
     /// The commits `compare` covers.
     compare_commits: Option<Arc<CompareCommits>>,
     /// Full message of the selected commit, shown above its files.
@@ -315,6 +317,7 @@ impl RepoView {
             pending: None,
             selected: None,
             multi: BTreeMap::new(),
+            multi_span: false,
             wip_selected: false,
             head_link: None,
             stashes: Vec::new(),

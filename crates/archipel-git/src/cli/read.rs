@@ -10,8 +10,8 @@ use archipel_model::diff::FileDiff;
 use archipel_model::history::{CommitMeta, CommitText, TopologyNode, WalkOrder};
 use archipel_model::journal::{HeadRef, RefSnapshot};
 use archipel_model::ports::{
-    ChurnReader, CommitChurn, DiffReader, DiffSide, HistoryReader, RefReader, RemoteInfo,
-    RemoteReader, StashReader, StatusReader,
+    ChurnReader, CommitChurn, DiffReader, DiffSide, HistoryReader, RangeStart, RefReader,
+    RemoteInfo, RemoteReader, StashReader, StatusReader,
 };
 use archipel_model::refs::{BranchInfo, RefKind, RefTip, StashEntry, TagInfo};
 use archipel_model::stats::{BlobSize, CommitRecord, RepoStorage, TreeFile};
@@ -801,6 +801,17 @@ const DIFF_ARGS: [&str; 5] = [
     "--no-color",
 ];
 
+impl GitCli {
+    /// The commit a range diff from `start` starts from; `None` from the
+    /// empty tree (before a root commit).
+    fn range_base(&self, repo: &RepoPath, start: RangeStart) -> Result<Option<Oid>, GitError> {
+        match start {
+            RangeStart::ParentOf(oid) => self.resolve(repo, &format!("{}^", oid.to_hex())),
+            RangeStart::At(oid) => Ok(Some(oid)),
+        }
+    }
+}
+
 impl DiffReader for GitCli {
     fn commit_diff(&self, repo: &RepoPath, commit: Oid) -> Result<Vec<FileDiff>, GitError> {
         let out = self.runner.run(
@@ -821,11 +832,11 @@ impl DiffReader for GitCli {
     fn range_diff(
         &self,
         repo: &RepoPath,
-        oldest: Oid,
+        start: RangeStart,
         newest: Oid,
     ) -> Result<Vec<FileDiff>, GitError> {
-        let base = match self.resolve(repo, &format!("{}^", oldest.to_hex()))? {
-            Some(parent) => parent.to_hex(),
+        let base = match self.range_base(repo, start)? {
+            Some(base) => base.to_hex(),
             // A root commit: from the empty tree, whose id depends on the
             // repository's hash function.
             None => self
@@ -854,11 +865,11 @@ impl DiffReader for GitCli {
     fn range_commits(
         &self,
         repo: &RepoPath,
-        oldest: Oid,
+        start: RangeStart,
         newest: Oid,
     ) -> Result<(Vec<Oid>, Vec<Oid>), GitError> {
         let newest = newest.to_hex();
-        let range = match self.resolve(repo, &format!("{}^", oldest.to_hex()))? {
+        let range = match self.range_base(repo, start)? {
             Some(base) => format!("{}...{newest}", base.to_hex()),
             // A root commit: the diff starts from the empty tree.
             None => newest,

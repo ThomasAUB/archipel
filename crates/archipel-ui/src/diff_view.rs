@@ -108,6 +108,18 @@ impl Revs {
             new: newest,
         }
     }
+
+    /// From `start` (a commit's first parent, or the commit itself) to
+    /// `newest`.
+    pub(crate) fn from_start(start: archipel_model::ports::RangeStart, newest: Oid) -> Self {
+        match start {
+            archipel_model::ports::RangeStart::ParentOf(oldest) => Self::span(oldest, newest),
+            archipel_model::ports::RangeStart::At(base) => Self {
+                old: base.to_hex(),
+                new: newest,
+            },
+        }
+    }
 }
 
 /// A diff flattened into rows once, so the view renders only the visible

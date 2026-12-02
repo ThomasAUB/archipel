@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use archipel_graph::GraphError;
+use archipel_model::ports::RangeStart;
 use archipel_model::requests::StashApplyMode;
 use archipel_model::{CancelToken, NoProgress, Oid};
 use gpui_kit::prelude::*;
@@ -97,6 +98,7 @@ impl RepoView {
         if set.remove(&row).is_none() {
             set.insert(row, oid);
         }
+        self.multi_span = false;
         self.set_selection(set, (row, oid), cx);
     }
 
@@ -129,6 +131,7 @@ impl RepoView {
                     .collect()
             })
             .unwrap_or_default();
+        self.multi_span = true;
         self.set_selection(set, anchor, cx);
     }
 
@@ -161,16 +164,24 @@ impl RepoView {
         cx.notify();
     }
 
-    /// The ends of a multi-selection: the oldest commit (lowest in the
-    /// graph), then the newest. Commits selected in between do not change
-    /// the diff, which holds the changes of the oldest to the newest.
-    pub(super) fn compared(&self) -> Option<(Oid, Oid)> {
+    /// The diff of a multi-selection: where it starts, then its newest
+    /// commit. Two commits picked with Ctrl+click: what changed between
+    /// them, from the oldest (lowest in the graph). More, or a range picked
+    /// with Shift+click: the changes of the oldest to the newest, both
+    /// included, from the oldest one's parent. Commits selected in between
+    /// do not change the diff.
+    pub(super) fn compared(&self) -> Option<(RangeStart, Oid)> {
         if self.multi.len() < 2 {
             return None;
         }
         let newer = *self.multi.values().next()?;
         let older = *self.multi.values().next_back()?;
-        Some((older, newer))
+        let start = if self.multi_span || self.multi.len() > 2 {
+            RangeStart::ParentOf(older)
+        } else {
+            RangeStart::At(older)
+        };
+        Some((start, newer))
     }
 
     /// Whether the diff of the multi-selection holds the changes of
@@ -195,7 +206,7 @@ impl RepoView {
             Some(pair) => self
                 .compare
                 .as_ref()
-                .filter(|(older, newer, _)| (*older, *newer) == pair)
+                .filter(|(start, newer, _)| (*start, *newer) == pair)
                 .map(|(_, _, doc)| doc),
             None => self.details.as_ref().map(|(_, doc)| doc),
         }
@@ -204,13 +215,13 @@ impl RepoView {
     /// Reads the diff between the ends of the multi-selection, when
     /// several commits are selected and it is not read yet.
     fn load_compare(&mut self, cx: &mut Context<Self>) {
-        let Some((older, newer)) = self.compared() else {
+        let Some((start, newer)) = self.compared() else {
             return;
         };
         if self
             .compare
             .as_ref()
-            .is_some_and(|(o, n, _)| (*o, *n) == (older, newer))
+            .is_some_and(|(s, n, _)| (*s, *n) == (start, newer))
         {
             return;
         }
@@ -219,13 +230,13 @@ impl RepoView {
         let diffs = self.core.diff_reader();
         let path = self.path.clone();
         let task = cx.background_spawn(async move {
-            let doc = diffs
-                .range_diff(&path, older, newer)
-                .map(|d| Arc::new(DiffDoc::new(d).with_revs(Some(Revs::span(older, newer)))))?;
+            let doc = diffs.range_diff(&path, start, newer).map(|d| {
+                Arc::new(DiffDoc::new(d).with_revs(Some(Revs::from_start(start, newer))))
+            })?;
             // Only the graph's marks miss them: not worth an error.
-            let (applied, undone) = diffs.range_commits(&path, older, newer).unwrap_or_default();
+            let (applied, undone) = diffs.range_commits(&path, start, newer).unwrap_or_default();
             let commits = CompareCommits {
-                pair: (older, newer),
+                pair: (start, newer),
                 applied: applied.into_iter().collect(),
                 undone: undone.into_iter().collect(),
             };
@@ -234,12 +245,12 @@ impl RepoView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |v, cx| {
-                if v.compared() != Some((older, newer)) {
+                if v.compared() != Some((start, newer)) {
                     return; // the selection changed meanwhile
                 }
                 match result {
                     Ok((d, commits)) => {
-                        v.compare = Some((older, newer, d));
+                        v.compare = Some((start, newer, d));
                         v.compare_commits = Some(commits);
                     }
                     Err(e) => v.status = Some(e.to_string()),
@@ -469,9 +480,14 @@ impl RepoView {
                     None => format!("All files ({})", doc.files.len()),
                 };
                 let at = match self.compared() {
-                    Some((older, newer)) => Some(format!(
-                        "{}^..{}",
-                        older.short(SHORT_OID),
+                    Some((start, newer)) => Some(format!(
+                        "{}{}..{}",
+                        start.commit().short(SHORT_OID),
+                        if matches!(start, RangeStart::ParentOf(_)) {
+                            "^"
+                        } else {
+                            ""
+                        },
                         newer.short(SHORT_OID)
                     )),
                     None => self.details.as_ref().map(|(oid, _)| oid.short(SHORT_OID)),
