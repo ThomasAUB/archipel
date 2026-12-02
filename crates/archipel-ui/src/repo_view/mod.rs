@@ -252,6 +252,9 @@ pub struct RepoView {
     search: Option<search::GraphSearch>,
     prompt_focus: FocusHandle,
     status: Option<String>,
+    /// The SHA of the details pane just copied, by element id, and the
+    /// count of copies, so that only the last one's timer hides it.
+    sha_copied: (Option<SharedString>, u64),
     /// The status shown whole (**Show all**): the one it was asked for.
     status_whole: Option<String>,
     refs: Arc<RefList>,
@@ -345,6 +348,7 @@ impl RepoView {
             search: None,
             prompt_focus: cx.focus_handle(),
             status: None,
+            sha_copied: (None, 0),
             status_whole: None,
             refs: Arc::default(),
             submodules: Arc::default(),
