@@ -324,6 +324,69 @@ pattern = 'version = "{version}"'
 }
 
 #[test]
+fn project_rules_naming_no_file_of_the_repo_leave_it_to_set_up() {
+    let e = Env::new();
+    std::fs::write(
+        e.repo.parent().unwrap().join("archipel.toml"),
+        r#"version = 1
+name = "ws"
+
+[[repo]]
+path = "app"
+
+[[settings.release_bump]]
+file = "version.txt"
+pattern = "{version}"
+"#,
+    )
+    .unwrap();
+    e.open();
+
+    // A tag alone is the user's choice in the setup, never a silent
+    // fallback: the project default is written for other repos.
+    let c = &e.block_on(e.app().release_candidates(&[])).unwrap()[0];
+    assert!(c.rules.is_empty(), "{:?}", c.rules);
+    assert_eq!(c.rules_from, None);
+}
+
+#[test]
+fn rules_edited_by_hand_after_opening_are_the_ones_released() {
+    let e = Env::new();
+    e.open();
+    let app = e.app();
+    let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
+    assert!(c.rules.is_empty());
+
+    // The project file edited outside the app, no Refresh since.
+    std::fs::write(
+        e.repo.parent().unwrap().join("archipel.toml"),
+        r#"version = 1
+name = "ws"
+
+[[repo]]
+path = "app"
+release_commit_message = "Bump version to {version}"
+
+[[repo.release_bump]]
+file = "Cargo.toml"
+pattern = 'version = "{version}"'
+anchors = ['name = "app"']
+"#,
+    )
+    .unwrap();
+
+    let c = &e.block_on(app.release_candidates(&[])).unwrap()[0];
+    assert_eq!(c.rules_from, Some(RulesScope::Repo));
+    assert_eq!(c.rules.len(), 1);
+    assert_eq!(c.commit_message, "Bump version to {version}");
+    let preview = e
+        .block_on(app.release_preview(c, &Version::new(0, 3, 0)))
+        .unwrap();
+    assert_eq!(preview.bump.edits.len(), 1);
+    assert_eq!(preview.commit_message, "Bump version to 0.3.0");
+}
+
+#[test]
 fn the_setup_offers_the_repo_template_over_the_project_rules() {
     let e = Env::new();
     std::fs::write(
@@ -343,6 +406,7 @@ pattern = "{version}"
 "#,
     )
     .unwrap();
+    write_commit(&e.repo, "version.txt", "0.2.0\n", "Write the version");
     e.open();
     let app = e.app();
 

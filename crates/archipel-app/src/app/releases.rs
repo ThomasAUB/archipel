@@ -4,9 +4,11 @@
 //! the bump commit, annotated tag and push of every repo as one undoable
 //! batch, then the forge release of each repo that was pushed.
 //!
-//! A release only uses saved bump rules: the repo's own
-//! (`[[repo.release_bump]]`), else the project's (`[[settings.release_bump]]`).
-//! A repo without rules is set up first ([`App::release_setup`]): the rules
+//! A release only uses saved bump rules, read again from the project file
+//! (it may have been edited by hand since the project was opened): the
+//! repo's own (`[[repo.release_bump]]`), else the project's
+//! (`[[settings.release_bump]]`), keeping the rules naming a file of the
+//! repo. A repo without rules is set up first ([`App::release_setup`]): the rules
 //! learned from its past bump commits (the release template) and the lines
 //! of its files holding the version, for the user to tick and save
 //! ([`App::save_release_rules`]).
@@ -122,7 +124,8 @@ pub struct ReleaseCandidate {
     pub truncated: bool,
     /// The version suggested from the commits.
     pub suggested: NextVersion,
-    /// The bump rules applied (none: set them up first, or tag only).
+    /// The bump rules applied, those naming a file of the repo (none: set
+    /// them up first, or tag only).
     pub rules: Vec<BumpRule>,
     /// Where `rules` come from; `None` when there are none.
     pub rules_from: Option<RulesScope>,
@@ -457,11 +460,23 @@ fn read_candidate(
         },
     };
     let suggested = suggest_version(latest.as_ref().map(|(_, v)| v), &commits, conventional);
-    // The repo's rules, else the project's: never guessed here.
-    let (rules, rules_from) = if !own.rules.is_empty() {
-        (own.rules, Some(RulesScope::Repo))
-    } else if !settings.release_bump.is_empty() {
-        (settings.release_bump.clone(), Some(RulesScope::Project))
+    // The repo's rules, else the project's: never guessed here. Only those
+    // naming a file of this repo count: a project default written for other
+    // repos (`version.txt`) bumps nothing here, and the release must not
+    // turn into a tag alone without the user choosing it in the setup.
+    let in_repo = |rules: &[BumpRule]| -> Vec<BumpRule> {
+        rules
+            .iter()
+            .filter(|r| git.files.read_file(path, &r.file).is_ok())
+            .cloned()
+            .collect()
+    };
+    let own_rules = in_repo(&own.rules);
+    let project_rules = in_repo(&settings.release_bump);
+    let (rules, rules_from) = if !own_rules.is_empty() {
+        (own_rules, Some(RulesScope::Repo))
+    } else if !project_rules.is_empty() {
+        (project_rules, Some(RulesScope::Project))
     } else {
         (Vec::new(), None)
     };
@@ -587,6 +602,45 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Takes up the release settings of the project file as it is now (the
+    /// repos' bump rules and commit messages, the project's release and
+    /// Conventional Commits settings): it may have been edited by hand since
+    /// the project was opened, and a release must not use rules it no longer
+    /// holds. The rest waits for Refresh. Kept as they are when the file
+    /// cannot be read.
+    fn reread_release_settings(&self) {
+        let Some(location) = self.project_location() else {
+            return;
+        };
+        let fresh = match self.services.projects.load(&location) {
+            Ok(def) => def,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read the project file again for the release");
+                return;
+            }
+        };
+        let mut guard = lock(&self.session);
+        let Some(s) = guard.as_mut().filter(|s| s.location == location) else {
+            return;
+        };
+        let (to, from) = (&mut s.def.settings, fresh.settings);
+        to.conventional_commits = from.conventional_commits;
+        to.conventional_types = from.conventional_types;
+        to.release_tag_format = from.release_tag_format;
+        to.release_notes_template = from.release_notes_template;
+        to.release_draft = from.release_draft;
+        to.release_commit_message = from.release_commit_message;
+        to.release_bump = from.release_bump;
+        for entry in &mut s.def.repos {
+            if let Some(f) = fresh.repos.iter().find(|f| f.path == entry.path) {
+                entry
+                    .release_commit_message
+                    .clone_from(&f.release_commit_message);
+                entry.release_bump.clone_from(&f.release_bump);
+            }
+        }
+    }
+
     /// What releasing each repo of `ids` (all when empty) would be, read
     /// in parallel; in project order.
     pub async fn release_candidates(
@@ -597,6 +651,7 @@ impl App {
         if rows.is_empty() {
             return Err(AppError::InvalidInput("no repository to release".into()));
         }
+        self.reread_release_settings();
         let settings = self.project_settings();
         let mut owns: HashMap<RepoId, OwnRelease> = HashMap::new();
         if let Some(s) = lock(&self.session).as_mut() {
