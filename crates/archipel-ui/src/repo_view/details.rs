@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 use archipel_model::changes::ChangeKind;
 use archipel_model::diff::FileDiff;
@@ -13,12 +14,13 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, ClipboardItem, Context, SharedString, div, px, uniform_list,
+    Anchor, AnyElement, ClickEvent, ClipboardItem, Context, SharedString, anchored, deferred, div,
+    px, uniform_list,
 };
 
 use crate::diff_view::DiffDoc;
 use crate::staging::{self};
-use crate::theme::{color, mono_font, row_height};
+use crate::theme::{color, mono_font, radius, row_height};
 use crate::widgets::{SHORT_OID, button, icon_text_button, list_row, scroll_list, section};
 
 use super::dialogs::NameForm;
@@ -26,6 +28,9 @@ use super::{OpenDiff, RepoView};
 
 /// Height of the commit message body in the details pane before it scrolls.
 const MESSAGE_BODY_HEIGHT: f32 = 160.0;
+
+/// How long "Copied" shows over a SHA clicked in the details pane.
+const COPIED_TIME: Duration = Duration::from_millis(1200);
 
 impl RepoView {
     /// The details pane: the staging panel for the uncommitted changes,
@@ -145,11 +150,13 @@ impl RepoView {
                     .child(format!("{} <{}>", m.author_name, m.author_email)),
             );
         }
-        el = el.child(
-            div()
-                .flex()
-                .child(copy_sha("details-sha", oid, oid.to_hex(), cx)),
-        );
+        el = el.child(div().flex().child(copy_sha(
+            "details-sha",
+            oid,
+            oid.to_hex(),
+            self.sha_copied_is("details-sha"),
+            cx,
+        )));
         Self::render_diff_details(el, &oid.to_hex(), doc, cx)
     }
 
@@ -170,6 +177,8 @@ impl RepoView {
                 .unwrap_or_default()
         };
         let line = |label: &'static str, oid: Oid, summary: String, cx: &mut Context<Self>| {
+            let id = SharedString::from(format!("compare-sha-{label}"));
+            let copied = self.sha_copied_is(&id);
             div()
                 .flex()
                 .gap_2()
@@ -181,12 +190,7 @@ impl RepoView {
                         .text_color(color(cx, T::FgMuted))
                         .child(label),
                 )
-                .child(copy_sha(
-                    SharedString::from(format!("compare-sha-{label}")),
-                    oid,
-                    oid.short(SHORT_OID),
-                    cx,
-                ))
+                .child(copy_sha(id, oid, oid.short(SHORT_OID), copied, cx))
                 .child(div().truncate().child(summary))
         };
         let (old_summary, new_summary) = (summary(older), summary(newer));
@@ -323,6 +327,11 @@ impl RepoView {
         Self::render_diff_details(header, &format!("stash-{oid}"), doc, cx)
     }
 
+    /// Whether "Copied" shows over the SHA of element `id`.
+    fn sha_copied_is(&self, id: &str) -> bool {
+        self.sha_copied.0.as_deref() == Some(id)
+    }
+
     /// A details header and the changed-files list below it.
     fn render_diff_details(
         header: gpui_kit::Div,
@@ -379,16 +388,44 @@ impl RepoView {
 }
 
 /// `text`, a commit's SHA shown in the details pane: a click copies the
-/// full SHA of `oid` to the clipboard.
+/// full SHA of `oid` to the clipboard, and "Copied" shows over it for
+/// [`COPIED_TIME`]; `copied` while it does.
 fn copy_sha(
-    id: impl Into<gpui_kit::ElementId>,
+    id: impl Into<SharedString>,
     oid: Oid,
     text: String,
+    copied: bool,
     cx: &mut Context<RepoView>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let id: SharedString = id.into();
     let hover = color(cx, T::FgDefault);
+    let bubble = copied.then(|| {
+        div().absolute().top_0().left_0().child(
+            deferred(
+                anchored()
+                    .anchor(Anchor::BottomLeft)
+                    .snap_to_window()
+                    .child(
+                        div()
+                            .mb_1()
+                            .px_2()
+                            .py_0p5()
+                            .text_xs()
+                            .text_color(color(cx, T::FgDefault))
+                            .bg(color(cx, T::BgElevated))
+                            .border_1()
+                            .border_color(color(cx, T::Border))
+                            .rounded(radius(cx))
+                            .shadow_md()
+                            .child("Copied"),
+                    ),
+            )
+            .with_priority(1),
+        )
+    });
     div()
-        .id(id)
+        .id(id.clone())
+        .relative()
         .flex_none()
         .text_xs()
         .font_family(mono_font(cx))
@@ -399,9 +436,22 @@ fn copy_sha(
             let sha = oid.to_hex();
             cx.write_to_clipboard(ClipboardItem::new_string(sha.clone()));
             v.status = Some(format!("Copied {sha}"));
+            let count = v.sha_copied.1 + 1;
+            v.sha_copied = (Some(id.clone()), count);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(COPIED_TIME).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.sha_copied.1 == count {
+                        v.sha_copied.0 = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
             cx.notify();
         }))
         .child(text)
+        .children(bubble)
 }
 
 /// Message of a stash without the `On <branch>: ` Git prefixes to the
