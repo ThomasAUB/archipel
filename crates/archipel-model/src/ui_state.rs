@@ -181,6 +181,8 @@ pub struct UiState {
     /// Show in the commit graphs the commits only `HEAD`'s reflog still
     /// reaches (reset away, amended, on deleted branches).
     pub show_reflog: bool,
+    /// The branches muted or solo in a repo's commit graph, by repo.
+    pub branch_filters: Vec<(RepoId, crate::refs::BranchFilter)>,
     /// Collapsed nodes of the dependency tree (absolute paths).
     pub collapsed_nodes: Vec<String>,
     /// Collapsed category groups of the sidebar (spec §1); the empty name
@@ -217,6 +219,31 @@ pub struct UiState {
 }
 
 impl UiState {
+    /// The branches muted or solo in the commit graph of `repo`.
+    #[must_use]
+    pub fn branch_filter(&self, repo: RepoId) -> crate::refs::BranchFilter {
+        self.branch_filters
+            .iter()
+            .find(|(r, _)| *r == repo)
+            .map(|(_, f)| f.clone())
+            .unwrap_or_default()
+    }
+
+    /// Changes the branch filter of `repo` with `change`; an empty one is
+    /// not kept.
+    pub fn update_branch_filter(
+        &mut self,
+        repo: RepoId,
+        change: impl FnOnce(&mut crate::refs::BranchFilter),
+    ) {
+        let mut filter = self.branch_filter(repo);
+        change(&mut filter);
+        self.branch_filters.retain(|(r, _)| *r != repo);
+        if !filter.is_empty() {
+            self.branch_filters.push((repo, filter));
+        }
+    }
+
     /// Whether `repo` is hidden.
     #[must_use]
     pub fn is_hidden(&self, repo: RepoId) -> bool {
@@ -345,6 +372,7 @@ impl Default for UiState {
             show_hidden: false,
             show_dependency_tree: false,
             show_reflog: false,
+            branch_filters: Vec::new(),
             collapsed_nodes: Vec::new(),
             collapsed_categories: Vec::new(),
             collapsed_ref_sections: Vec::new(),

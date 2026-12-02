@@ -446,10 +446,25 @@ impl App {
     /// showing the reflog when the project's UI state says so.
     #[must_use]
     pub fn history_view(&self) -> archipel_graph::HistoryView {
-        let options = archipel_graph::GraphOptions {
+        self.graph_view(archipel_graph::GraphOptions {
             show_reflog: self.ui_state().is_some_and(|ui| ui.show_reflog),
             ..archipel_graph::GraphOptions::from_settings(&self.settings)
-        };
+        })
+    }
+
+    /// [`history_view`](Self::history_view) of `repo`, with the branches
+    /// muted or solo in its graph left out.
+    #[must_use]
+    pub fn repo_history_view(&self, repo: RepoId) -> archipel_graph::HistoryView {
+        let ui = self.ui_state();
+        self.graph_view(archipel_graph::GraphOptions {
+            show_reflog: ui.as_ref().is_some_and(|ui| ui.show_reflog),
+            branch_filter: ui.map(|ui| ui.branch_filter(repo)).unwrap_or_default(),
+            ..archipel_graph::GraphOptions::from_settings(&self.settings)
+        })
+    }
+
+    fn graph_view(&self, options: archipel_graph::GraphOptions) -> archipel_graph::HistoryView {
         archipel_graph::HistoryView::new(
             self.services.git.history.clone(),
             self.services.git.refs.clone(),

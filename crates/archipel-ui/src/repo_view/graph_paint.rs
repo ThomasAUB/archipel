@@ -125,11 +125,13 @@ impl RepoView {
             .ui_state()
             .is_some_and(|ui| ui.show_reflog)
             .then(|| render_reflog_banner(cx));
+        let filtered = render_filter_banner(&self.branch_filter(), cx);
         div()
             .size_full()
             .flex()
             .flex_col()
             .children(reflog)
+            .children(filtered)
             .children(search)
             .child(header)
             .child(
@@ -649,6 +651,45 @@ fn render_reflog_banner(cx: &mut Context<RepoView>) -> AnyElement {
                 .child("Exit"),
         )
         .into_any_element()
+}
+
+/// The strip above the graph while branches are muted or one is solo,
+/// with **Show all**.
+fn render_filter_banner(
+    filter: &archipel_model::refs::BranchFilter,
+    cx: &mut Context<RepoView>,
+) -> Option<AnyElement> {
+    let text = match (&filter.solo, filter.muted.len()) {
+        (Some(solo), _) => format!("Solo: only {solo} is shown"),
+        (None, 0) => return None,
+        (None, 1) => format!("{} is muted", filter.muted[0]),
+        (None, n) => format!("{n} branches are muted"),
+    };
+    let hover = color(cx, T::AccentHover);
+    Some(
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_1()
+            .bg(color(cx, T::BgElevated))
+            .border_b_1()
+            .border_color(color(cx, T::BorderSubtle))
+            .text_sm()
+            .child(div().text_color(color(cx, T::FgDefault)).child(text))
+            .child(
+                div()
+                    .id("branch-filter-clear")
+                    .cursor_pointer()
+                    .text_color(color(cx, T::AccentText))
+                    .hover(move |s| s.text_color(hover))
+                    .on_click(cx.listener(|v, _, _, cx| v.clear_branch_filter(cx)))
+                    .child("Show all"),
+            )
+            .into_any_element(),
+    )
 }
 
 /// Time `t` as shown in date column `column`: relative, or exact.

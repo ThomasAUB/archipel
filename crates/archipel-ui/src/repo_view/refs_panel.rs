@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use archipel_app::forge::{BranchCiMark, branch_ci_mark};
-use archipel_model::refs::{RefKind, RefTip};
+use archipel_model::refs::{BranchFilter, RefKind, RefTip};
 use archipel_model::requests::LocalCounterpart;
 use archipel_model::submodule::SubmoduleInfo;
 use archipel_model::ui_state::UiState;
@@ -149,39 +149,8 @@ impl RepoView {
             .unwrap_or_default()
             .collapsed_ref_sections;
         let is_collapsed = move |title: &str| collapsed.iter().any(|c| c == title);
-        // Indices of the shown rows: the refs rows, then the submodules
-        // header and the submodules.
-        let mut shown = Vec::with_capacity(refs.rows.len());
-        let mut open = true;
-        // The depth of the collapsed folder whose rows are being skipped.
-        let mut folded_at: Option<usize> = None;
-        for (i, row) in refs.rows.iter().enumerate() {
-            let depth = match row {
-                RefRow::Header(title, _) => {
-                    open = !is_collapsed(title);
-                    folded_at = None;
-                    shown.push(i);
-                    continue;
-                }
-                RefRow::Tip { depth, .. } | RefRow::Folder { depth, .. } => *depth,
-                RefRow::Worktree(_) => 0,
-            };
-            if folded_at.is_some_and(|d| depth > d) {
-                continue;
-            }
-            folded_at = match row {
-                RefRow::Folder { key, depth, .. } if is_collapsed(key) => Some(*depth),
-                _ => None,
-            };
-            if open {
-                shown.push(i);
-            }
-        }
-        let base = refs.rows.len();
-        shown.push(base);
-        if !is_collapsed("SUBMODULES") {
-            shown.extend(base + 1..=base + subs.len());
-        }
+        let filter = self.branch_filter();
+        let shown = shown_rows(&refs.rows, subs.len(), &is_collapsed);
         let list = uniform_list(
             "refs",
             shown.len(),
@@ -223,12 +192,16 @@ impl RepoView {
                                     }
                                     _ => None,
                                 };
-                                Some(render_ref_row(i, row, folded, ci, elsewhere, repo, cx))
+                                let shown_as = FilterMark::of_row(&filter, row);
+                                Some(render_ref_row(
+                                    i, row, folded, ci, elsewhere, shown_as, repo, cx,
+                                ))
                             }
                             Some(0) => Some(render_ref_row(
                                 i,
                                 &RefRow::Header("SUBMODULES", subs.len()),
                                 is_collapsed("SUBMODULES"),
+                                None,
                                 None,
                                 None,
                                 this.path.id(),
@@ -243,6 +216,40 @@ impl RepoView {
         scroll_list("refs-scroll", list)
             .handle(&self.refs_scroll)
             .into_any_element()
+    }
+
+    /// Mutes branch `name`, or makes it the only one (`solo`), in this
+    /// repo's graph; again shows it, or every branch. Reloads the graph.
+    pub(super) fn toggle_branch_filter(&mut self, name: &str, solo: bool, cx: &mut Context<Self>) {
+        let repo = self.path.id();
+        self.core.update_ui_state(|ui| {
+            ui.update_branch_filter(repo, |f| {
+                if solo {
+                    f.toggle_solo(name);
+                } else {
+                    f.toggle_mute(name);
+                }
+            });
+        });
+        self.load_graph(cx);
+        cx.notify();
+    }
+
+    /// The branches muted or solo in this repo's graph.
+    pub(super) fn branch_filter(&self) -> BranchFilter {
+        self.core
+            .ui_state()
+            .map(|ui| ui.branch_filter(self.path.id()))
+            .unwrap_or_default()
+    }
+
+    /// Shows every branch of this repo's graph again.
+    pub(super) fn clear_branch_filter(&mut self, cx: &mut Context<Self>) {
+        let repo = self.path.id();
+        self.core
+            .update_ui_state(|ui| ui.update_branch_filter(repo, |f| *f = BranchFilter::default()));
+        self.load_graph(cx);
+        cx.notify();
     }
 
     /// Collapses the whole refs pane to a thin strip, or expands it back.
@@ -354,6 +361,43 @@ fn render_refs_strip(cx: &mut Context<RepoView>) -> AnyElement {
 }
 
 /// Left padding of a branch or folder row under `depth` folders.
+/// Indices of the shown rows of `rows`, collapsed sections and folders
+/// left out, then the submodules header and its `subs` rows.
+fn shown_rows(rows: &[RefRow], subs: usize, is_collapsed: &dyn Fn(&str) -> bool) -> Vec<usize> {
+    let mut shown = Vec::with_capacity(rows.len());
+    let mut open = true;
+    // The depth of the collapsed folder whose rows are being skipped.
+    let mut folded_at: Option<usize> = None;
+    for (i, row) in rows.iter().enumerate() {
+        let depth = match row {
+            RefRow::Header(title, _) => {
+                open = !is_collapsed(title);
+                folded_at = None;
+                shown.push(i);
+                continue;
+            }
+            RefRow::Tip { depth, .. } | RefRow::Folder { depth, .. } => *depth,
+            RefRow::Worktree(_) => 0,
+        };
+        if folded_at.is_some_and(|d| depth > d) {
+            continue;
+        }
+        folded_at = match row {
+            RefRow::Folder { key, depth, .. } if is_collapsed(key) => Some(*depth),
+            _ => None,
+        };
+        if open {
+            shown.push(i);
+        }
+    }
+    let base = rows.len();
+    shown.push(base);
+    if !is_collapsed("SUBMODULES") {
+        shown.extend(base + 1..=base + subs);
+    }
+    shown
+}
+
 fn indent(depth: usize) -> gpui_kit::Pixels {
     #[allow(clippy::cast_precision_loss)] // a few folders deep
     let depth = depth as f32;
@@ -477,12 +521,136 @@ fn render_folder_row(
 /// One row of the refs panel; `collapsed` for a header whose section is
 /// collapsed, or a folder that is.
 #[allow(clippy::too_many_arguments)] // one row, everything it shows
+/// How a branch row shows the branch filter: its Mute and Solo toggles,
+/// and whether the graph leaves the branch out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent marks
+pub(super) struct FilterMark {
+    muted: bool,
+    solo: bool,
+    /// Left out of the graph (muted, or another branch is solo).
+    hidden: bool,
+    /// The checked-out branch: `HEAD` shows it, so it cannot be muted.
+    current: bool,
+}
+
+impl FilterMark {
+    /// The mark of `row`, a branch.
+    fn of_row(filter: &BranchFilter, row: &RefRow) -> Option<Self> {
+        match row {
+            RefRow::Tip { tip, current, .. } if is_branch(tip) => {
+                Some(Self::of(filter, &tip.name, *current))
+            }
+            _ => None,
+        }
+    }
+
+    fn of(filter: &BranchFilter, name: &str, current: bool) -> Self {
+        let solo = filter.is_solo(name);
+        let muted = filter.is_muted(name);
+        Self {
+            muted,
+            solo,
+            hidden: if filter.solo.is_some() {
+                !solo
+            } else {
+                muted && !current
+            },
+            current,
+        }
+    }
+}
+
+/// The Mute and Solo toggles of branch `name` (row `i`): shown on hover,
+/// or while on.
+fn render_filter_toggles(
+    i: usize,
+    name: &str,
+    mark: FilterMark,
+    group: SharedString,
+    cx: &mut Context<RepoView>,
+) -> AnyElement {
+    let toggle = |id: &str,
+                  letter: &'static str,
+                  on: bool,
+                  token: T,
+                  tip: String,
+                  solo: bool,
+                  cx: &mut Context<RepoView>| {
+        let tint = color(cx, token);
+        let name = name.to_owned();
+        div()
+            .id(SharedString::from(format!("ref-{id}-{i}")))
+            .w(px(16.0))
+            .h(px(16.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.0))
+            .text_xs()
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .when(on, |d| d.bg(tint).text_color(color(cx, T::AccentFg)))
+            .when(!on, |d| {
+                d.text_color(color(cx, T::FgSubtle))
+                    .hover(move |s| s.text_color(tint))
+            })
+            .tooltip(move |_, cx| crate::widgets::TextTooltip::view(std::slice::from_ref(&tip), cx))
+            .on_click(cx.listener(move |v, _, _, cx| {
+                cx.stop_propagation();
+                v.toggle_branch_filter(&name, solo, cx);
+            }))
+            .child(letter)
+    };
+    let on = mark.muted || mark.solo;
+    div()
+        .flex()
+        .flex_none()
+        .gap(px(2.0))
+        .ml_1()
+        .when(!on, |d| {
+            d.opacity(0.0).group_hover(group, |s| s.opacity(1.0))
+        })
+        .when(!mark.current || mark.muted, |d| {
+            d.child(toggle(
+                "mute",
+                "M",
+                mark.muted,
+                T::StatusWarning,
+                if mark.muted {
+                    format!("Show {name} in the graph again")
+                } else {
+                    format!("Mute {name}: leave it out of the graph")
+                },
+                false,
+                cx,
+            ))
+        })
+        .child(toggle(
+            "solo",
+            "S",
+            mark.solo,
+            T::Accent,
+            if mark.solo {
+                "Show every branch again".to_owned()
+            } else {
+                format!("Solo {name}: show only it in the graph")
+            },
+            true,
+            cx,
+        ))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // a row and its marks
 fn render_ref_row(
     i: usize,
     row: &RefRow,
     collapsed: bool,
     ci: Option<BranchCiMark>,
     elsewhere: Option<std::path::PathBuf>,
+    shown_as: Option<FilterMark>,
     repo: archipel_model::RepoId,
     cx: &mut Context<RepoView>,
 ) -> AnyElement {
@@ -539,7 +707,12 @@ fn render_ref_row(
             let tip = tip.clone();
             let menu_tip = tip.clone();
             let drag_tip = tip.clone();
+            let group = SharedString::from(format!("ref-row-{i}"));
+            let toggles =
+                shown_as.map(|mark| render_filter_toggles(i, &tip.name, mark, group.clone(), cx));
+            let hidden = shown_as.is_some_and(|m| m.hidden);
             base.id(SharedString::from(format!("ref-{i}")))
+                .group(group)
                 .pl(indent(*depth))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
@@ -564,13 +737,21 @@ fn render_ref_row(
                 .when(is_branch(&drag_tip), |d| {
                     branch_drag_and_drop(d, &drag_tip, cx)
                 })
-                .child(div().min_w_0().truncate().child(if *current {
-                    format!("● {name}")
-                } else {
-                    name
-                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(hidden, |d| d.text_color(color(cx, T::FgDisabled)))
+                        .child(if *current {
+                            format!("● {name}")
+                        } else {
+                            name
+                        }),
+                )
                 .when_some(ci, |d, ci| d.child(render_ci_mark(i, ci, cx)))
                 .when_some(elsewhere, |d, path| d.child(worktree_mark(i, &path, cx)))
+                .children(toggles)
                 .into_any_element()
         }
     }
