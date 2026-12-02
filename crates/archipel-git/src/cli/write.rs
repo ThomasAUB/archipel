@@ -908,6 +908,23 @@ impl HistoryRewriter for GitCli {
         };
         self.write(repo, &[verb, flag]).map(drop)
     }
+
+    fn rebase_commits(
+        &self,
+        repo: &RepoPath,
+        oldest: Oid,
+    ) -> Result<Vec<archipel_model::history::RebaseCommit>, GitError> {
+        self.rebase_commits_impl(repo, oldest)
+    }
+
+    fn interactive_rebase(
+        &self,
+        repo: &RepoPath,
+        oldest: Oid,
+        steps: &[archipel_model::requests::RebaseStep],
+    ) -> Result<(), GitError> {
+        self.interactive_rebase_impl(repo, oldest, steps)
+    }
 }
 
 impl MergeToolLauncher for GitCli {

@@ -27,6 +27,15 @@ pub struct SquashPreview {
     pub message: String,
 }
 
+/// A commit an interactive rebase can rework: its id and full message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebaseCommit {
+    /// Commit id.
+    pub oid: Oid,
+    /// Full message.
+    pub message: String,
+}
+
 /// Display metadata of a commit, loaded only for visible rows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitMeta {

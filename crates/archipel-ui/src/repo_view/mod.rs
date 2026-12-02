@@ -21,6 +21,7 @@ mod loading;
 mod menu;
 mod navigation;
 mod operations;
+mod rebase;
 mod refs_panel;
 mod reword;
 mod search;
@@ -249,6 +250,8 @@ pub struct RepoView {
     confirm: Option<Confirm>,
     /// The squash dialog, once the range is checked.
     squash: Option<squash::SquashDialog>,
+    /// The interactive rebase dialog, once its commits are read.
+    rebase: Option<rebase::RebaseDialog>,
     /// The message of the selected commit, while edited in the details pane.
     reword: Option<reword::RewordEdit>,
     /// The find bar above the graph (`Ctrl+F`).
@@ -348,6 +351,7 @@ impl RepoView {
             menu_sub_hovered: false,
             confirm: None,
             squash: None,
+            rebase: None,
             reword: None,
             search: None,
             prompt_focus: cx.focus_handle(),
@@ -820,6 +824,7 @@ impl Render for RepoView {
         let confirm = self.render_confirm(cx);
         let worktree_prompt = self.render_worktree_prompt(cx);
         let squash = self.render_squash(cx);
+        let rebase = self.render_rebase(cx);
         let menu = self.render_menu(cx);
         let name_form = self.render_name_form(cx);
         let ignore = crate::ignore::render(self, cx);
@@ -850,6 +855,7 @@ impl Render for RepoView {
             .children(confirm)
             .children(worktree_prompt)
             .children(squash)
+            .children(rebase)
             .children(ignore)
             .children(menu)
     }

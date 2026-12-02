@@ -255,6 +255,31 @@ pub enum MergeMode {
     NoFastForward,
 }
 
+/// What an interactive rebase does with a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RebaseAction {
+    /// Keeps it (with a new message when the step has one: a reword).
+    Pick,
+    /// Melds it into the commit before it, both messages kept.
+    Squash,
+    /// Melds it into the commit before it, its message dropped.
+    Fixup,
+    /// Leaves it out.
+    Drop,
+}
+
+/// One step of an interactive rebase, in the new order (oldest first).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseStep {
+    /// The commit.
+    pub commit: Oid,
+    /// What is done with it.
+    pub action: RebaseAction,
+    /// The message the commit made so far gets once this step is applied:
+    /// a reword on a pick, the melded message on the last step of a squash.
+    pub message: Option<String>,
+}
+
 /// Action on a stopped merge, rebase, cherry-pick or revert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SequenceAction {

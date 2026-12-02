@@ -16,8 +16,8 @@ use archipel_model::ports::{
 };
 use archipel_model::requests::{
     CheckoutTarget, CommitMode, CommitRequest, DeleteMode, FetchRequest, ForceMode, MergeMode,
-    PatchDirection, PullMode, PushRequest, ResetMode, SequenceAction, StashApplyMode, StashRequest,
-    TagRequest, UntrackedMode,
+    PatchDirection, PullMode, PushRequest, RebaseAction, RebaseStep, ResetMode, SequenceAction,
+    StashApplyMode, StashRequest, TagRequest, UntrackedMode,
 };
 use archipel_model::{
     CancelToken, GitError, HeadState, NoProgress, Oid, Progress, RepoOp, RepoPath,
@@ -1052,4 +1052,118 @@ fn reads_the_staged_version_of_a_file() {
     assert_eq!(cli.read_index_blob(&path, "a.txt").unwrap(), b"staged\n");
     assert_eq!(cli.read_index_blob(&path, "-dash.txt").unwrap(), b"dash\n");
     assert!(cli.read_index_blob(&path, "missing.txt").is_err());
+}
+
+/// Commits `file` with `content`; returns the commit.
+fn commit_file(repo: &TestRepo, file: &str, content: &str, message: &str) -> Oid {
+    repo.write(file, content).unwrap();
+    Oid::from_hex(&repo.commit_all(message).unwrap()).unwrap()
+}
+
+/// The subjects of the first-parent history of `HEAD`, newest first.
+fn subjects(repo: &TestRepo) -> Vec<String> {
+    repo.git(&["log", "--first-parent", "--format=%s"])
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn rebase_step(commit: Oid, action: RebaseAction, message: Option<&str>) -> RebaseStep {
+    RebaseStep {
+        commit,
+        action,
+        message: message.map(str::to_owned),
+    }
+}
+
+#[test]
+fn interactive_rebase_reorders_rewords_melds_and_drops() {
+    use RebaseAction::{Drop, Fixup, Pick, Squash};
+
+    let (repo, path, cli) = setup();
+    let add_a = commit_file(&repo, "a1.txt", "a\n", "add a");
+    let add_b = commit_file(&repo, "b.txt", "b\n", "add b");
+    let add_c = commit_file(&repo, "c.txt", "c\n", "add c");
+    let add_d = commit_file(&repo, "d.txt", "d\n", "add d");
+    let add_e = commit_file(&repo, "e.txt", "e\n", "add e");
+    // A local change the rebase stashes and restores.
+    repo.write("a.txt", "local\n").unwrap();
+
+    let listed = cli.rebase_commits(&path, add_a).unwrap();
+    let listed: Vec<Oid> = listed.iter().map(|c| c.oid).collect();
+    assert_eq!(listed, [add_a, add_b, add_c, add_d, add_e]);
+
+    let steps = [
+        rebase_step(add_c, Pick, Some("c, reworded")),
+        rebase_step(add_a, Pick, None),
+        rebase_step(add_b, Squash, Some("a and b")),
+        rebase_step(add_d, Drop, None),
+        rebase_step(add_e, Fixup, None),
+    ];
+    cli.interactive_rebase(&path, add_a, &steps).unwrap();
+
+    assert_eq!(subjects(&repo), ["a and b", "c, reworded", "initial"]);
+    // `e` melded into `a and b`, `d` left out.
+    assert!(repo.path().join("e.txt").exists());
+    assert!(!repo.path().join("d.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+        "local\n"
+    );
+    assert_eq!(cli.summary(&path).unwrap().in_progress, None);
+}
+
+#[test]
+fn interactive_rebase_from_the_root_commit() {
+    use RebaseAction::Pick;
+
+    let (repo, path, cli) = setup();
+    let root = Oid::from_hex(&repo.git(&["rev-parse", "HEAD"]).unwrap()).unwrap();
+    let b = commit_file(&repo, "b.txt", "b\n", "add b");
+    cli.interactive_rebase(
+        &path,
+        root,
+        &[
+            rebase_step(b, Pick, None),
+            rebase_step(root, Pick, Some("first")),
+        ],
+    )
+    .unwrap();
+    assert_eq!(subjects(&repo), ["first", "add b"]);
+}
+
+#[test]
+fn interactive_rebase_stops_on_a_conflict_and_aborts() {
+    use RebaseAction::Pick;
+
+    let (repo, path, cli) = setup();
+    let one = commit_file(&repo, "a.txt", "one\nTWO\nthree\n", "two upper");
+    let two = commit_file(&repo, "a.txt", "one\nTWO!\nthree\n", "two loud");
+    let head = cli.resolve(&path, "HEAD").unwrap();
+    // `two` before `one`: its change does not apply without `one`'s.
+    let swapped = [rebase_step(two, Pick, None), rebase_step(one, Pick, None)];
+    assert!(cli.interactive_rebase(&path, one, &swapped).is_err());
+    assert_eq!(
+        cli.summary(&path).unwrap().in_progress,
+        Some(RepoOp::Rebase)
+    );
+    cli.sequence(&path, SequenceAction::Abort).unwrap();
+    assert_eq!(cli.summary(&path).unwrap().in_progress, None);
+    assert_eq!(cli.resolve(&path, "HEAD").unwrap(), head);
+}
+
+#[test]
+fn interactive_rebase_refuses_merges_and_commits_off_the_branch() {
+    let (repo, path, cli) = setup();
+    let base = Oid::from_hex(&repo.git(&["rev-parse", "HEAD"]).unwrap()).unwrap();
+    repo.git(&["checkout", "-q", "-b", "side"]).unwrap();
+    let side = commit_file(&repo, "s.txt", "s\n", "side");
+    repo.git(&["checkout", "-q", "-"]).unwrap();
+    commit_file(&repo, "m.txt", "m\n", "main");
+    repo.git(&["merge", "-q", "--no-edit", "side"]).unwrap();
+    // `side` is not on the first-parent history; a merge is after `base`.
+    assert!(cli.rebase_commits(&path, side).is_err());
+    let err = cli.rebase_commits(&path, base).unwrap_err().to_string();
+    assert!(err.contains("merge"), "{err}");
 }

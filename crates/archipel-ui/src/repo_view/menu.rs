@@ -70,6 +70,9 @@ pub(super) enum MenuAction {
     Revert(Oid),
     /// Opens the squash dialog once the range is checked.
     Squash(SquashRange),
+    /// Opens the interactive rebase dialog from this commit once its
+    /// commits are read.
+    InteractiveRebase(Oid),
     Reset(Oid, ResetMode),
     Merge(String),
     Rebase(String),
@@ -305,6 +308,12 @@ fn commit_entries(oid: Oid, refs: &[RefTip], current: Option<&str>) -> Vec<MenuE
             A::RebaseOntoCommit(oid),
         ));
     }
+    // Reworks the current branch from this commit: refused, with the
+    // reason, off its first-parent history.
+    out.push(item(
+        format!("Interactive rebase of {onto} from here…"),
+        A::InteractiveRebase(oid),
+    ));
     out.extend([
         item(
             format!("Reset {onto} here (soft)"),
@@ -795,6 +804,7 @@ impl RepoView {
                 );
             }
             MenuAction::Squash(range) => self.start_squash(range, window, cx),
+            MenuAction::InteractiveRebase(oid) => self.start_rebase(oid, window, cx),
             MenuAction::Reset(oid, mode) => {
                 self.run(
                     format!("Reset to {}", oid.short(SHORT_OID)),

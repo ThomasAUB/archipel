@@ -18,30 +18,30 @@ use crate::gitdir::GitDirs;
 
 /// A commit of the first-parent history read for a squash.
 #[derive(Debug)]
-struct Link {
-    oid: Oid,
-    parents: Vec<Oid>,
+pub(super) struct Link {
+    pub(super) oid: Oid,
+    pub(super) parents: Vec<Oid>,
 }
 
 /// What a commit is recreated with.
-struct Recorded {
+pub(super) struct Recorded {
     tree: String,
     author_name: String,
     author_email: String,
     author_date: String,
-    message: String,
+    pub(super) message: String,
 }
 
 /// The commits a squash rewrites.
-struct SquashPlan {
+pub(super) struct SquashPlan {
     head: Oid,
     /// The squashed commits, oldest first.
-    squashed: Vec<Link>,
+    pub(super) squashed: Vec<Link>,
     /// The commits after the range up to `HEAD`, oldest first.
-    after: Vec<Link>,
+    pub(super) after: Vec<Link>,
 }
 
-fn refuse(why: impl Into<String>) -> GitError {
+pub(super) fn refuse(why: impl Into<String>) -> GitError {
     GitError::InvalidRequest(why.into())
 }
 
@@ -49,7 +49,7 @@ impl GitCli {
     /// Reads and checks the commits from `oldest` to `newest`: consecutive
     /// commits of the first-parent history of `HEAD`, no merge among them
     /// (a single commit, reworded, may be a merge).
-    fn squash_plan(
+    pub(super) fn squash_plan(
         &self,
         repo: &RepoPath,
         oldest: Oid,
@@ -128,7 +128,7 @@ impl GitCli {
         })
     }
 
-    fn parents(&self, repo: &RepoPath, commit: Oid) -> Result<Vec<Oid>, GitError> {
+    pub(super) fn parents(&self, repo: &RepoPath, commit: Oid) -> Result<Vec<Oid>, GitError> {
         let text = self
             .runner
             .run(
@@ -152,7 +152,11 @@ impl GitCli {
     }
 
     /// Tree, author and message of `commits`, in order.
-    fn recorded(&self, repo: &RepoPath, commits: &[Oid]) -> Result<Vec<Recorded>, GitError> {
+    pub(super) fn recorded(
+        &self,
+        repo: &RepoPath,
+        commits: &[Oid],
+    ) -> Result<Vec<Recorded>, GitError> {
         if commits.is_empty() {
             return Ok(Vec::new());
         }
@@ -327,7 +331,7 @@ fn combined_message<'a>(messages: impl Iterator<Item = &'a str>) -> String {
 
 /// `message` with trailing whitespace trimmed and one final newline, as
 /// `git commit` stores it.
-fn normalized(message: &str) -> String {
+pub(super) fn normalized(message: &str) -> String {
     let lines: Vec<&str> = message.trim().lines().map(str::trim_end).collect();
     format!("{}\n", lines.join("\n"))
 }
