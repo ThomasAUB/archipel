@@ -244,6 +244,29 @@ Line coverage (needs `cargo install cargo-llvm-cov` and
 cargo llvm-cov --workspace --exclude xtask --exclude archipel-fixtures --html --open
 ```
 
+### Commits
+
+From 0.16.1 on, commit messages follow
+[Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
+
+```
+<type>(<optional scope>): <summary>
+
+<optional body>
+
+<optional footer, e.g. BREAKING CHANGE: ...>
+```
+
+- Types: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`,
+  `chore`, `style`, `revert`.
+- Scope: the area touched, usually the crate without its `archipel-` prefix
+  (`feat(graph): …`, `fix(ops): …`), or `ui`, `release`, `deps`.
+- A breaking change gets `!` after the type/scope and a `BREAKING CHANGE:` footer.
+- Release bumps: `chore(release): bump version to X.Y.Z`.
+
+The release flow reads these to suggest the next version (`feat` → minor,
+`fix` and the rest → patch, `!` → major) and to group the release notes.
+
 ### Workspace
 
 ```
