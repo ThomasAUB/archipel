@@ -372,7 +372,7 @@ impl RepoView {
             }
             "escape" if self.search.is_some() => self.close_search(window, cx),
             "enter" => match self.selected.and_then(Selected::placed) {
-                Some((row, oid)) => self.checkout_row(row, oid, cx),
+                Some((row, oid)) => self.checkout_row(row, oid, window, cx),
                 None => return,
             },
             _ => return,

@@ -829,3 +829,41 @@ fn checkout_updated_fast_forwards_only_a_branch_behind() {
     assert_eq!(branch(&e).as_deref(), Some("side"));
     assert_eq!(e.head(), side);
 }
+
+#[test]
+fn reset_branch_to_moves_a_diverged_branch_and_undoes() {
+    let e = env();
+    e.repo.git(&["branch", "side", "HEAD"]).unwrap();
+    let tip = e.commit("b.txt", "b");
+    e.actions
+        .checkout(&e.path, &CheckoutTarget::Branch("side".into()), None)
+        .unwrap();
+    let side = e.commit("c.txt", "c");
+    assert_eq!(
+        e.actions.branch_sync(&e.path, "side", tip).unwrap(),
+        BranchSync::Diverged
+    );
+
+    // Checked out: reset in place, uncommitted changes kept.
+    std::fs::write(e.repo.path().join("wip.txt"), "wip").unwrap();
+    e.actions.reset_branch_to(&e.path, "side", tip).unwrap();
+    assert_eq!(e.head(), tip);
+    assert!(e.repo.path().join("wip.txt").exists());
+    e.undo_last().unwrap();
+    assert_eq!(e.head(), side);
+
+    // Not checked out: moved, then checked out.
+    e.actions
+        .checkout(&e.path, &CheckoutTarget::Branch("main".into()), None)
+        .unwrap();
+    e.actions.reset_branch_to(&e.path, "side", tip).unwrap();
+    assert_eq!(e.head(), tip);
+    let on = e
+        .cli
+        .summary(&e.path)
+        .unwrap()
+        .head
+        .branch()
+        .map(str::to_owned);
+    assert_eq!(on.as_deref(), Some("side"));
+}
