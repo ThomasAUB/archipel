@@ -21,7 +21,7 @@ use archipel_app::{
 };
 use archipel_model::forge::{
     CloseReason, ForgeAccount, ForgeKind, ForgeRepo, Issue, IssueDraft, MergeMethod, MergeState,
-    Namespace, PullRequestStatus, RemoteRepo,
+    Namespace, NamespaceKind, PullRequestStatus, RemoteRepo,
 };
 use archipel_model::{RepoId, Timestamp};
 use archipel_theme::ColorToken as T;
@@ -137,6 +137,11 @@ pub struct ForgePanel {
     account: Option<ForgeAccount>,
     namespaces: Vec<Namespace>,
     namespace: Option<Namespace>,
+    /// Where the namespace tree is browsed: the path of the open group
+    /// (empty: the top level).
+    ns_dir: String,
+    /// Keywords searching every namespace (replaces the tree when typed).
+    ns_filter: Entity<InputState>,
     repos: Vec<(RemoteRepo, bool)>,
     filter: Entity<InputState>,
     folder: Option<PathBuf>,
@@ -294,6 +299,7 @@ impl ForgePanel {
             cx,
         );
         let filter = input("Filter repositories", window, cx);
+        let ns_filter = input("Search groups and organizations (keywords)", window, cx);
         let url = input(
             "https://host/owner/repo.git or git@host:owner/repo.git (several: separate with spaces)",
             window,
@@ -362,6 +368,8 @@ impl ForgePanel {
             account: None,
             namespaces: Vec::new(),
             namespace: None,
+            ns_dir: String::new(),
+            ns_filter,
             repos: Vec::new(),
             filter,
             folder: None,
@@ -1272,6 +1280,7 @@ impl ForgePanel {
         self.account = Some(account.clone());
         self.namespaces.clear();
         self.namespace = None;
+        self.ns_dir.clear();
         self.repos.clear();
         let core = self.core.clone();
         let picked = account.clone();
@@ -2226,6 +2235,162 @@ impl ForgePanel {
             )
     }
 
+    /// The namespaces of the account: the matches of the typed keywords,
+    /// or one level of the group tree with the way back up.
+    #[allow(clippy::too_many_lines)] // declarative element tree
+    fn render_namespaces(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let query = self.ns_filter.read(cx).value().to_string();
+        let searching = !query.trim().is_empty();
+        let active = self.namespace.as_ref().map(|n| n.path.clone());
+        let muted = color(cx, T::FgMuted);
+        let accent = color(cx, T::AccentText);
+        let row = |id: SharedString, on: bool, cx: &mut Context<Self>| {
+            let hover = color(cx, T::BgHover);
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py(px(2.0))
+                .rounded(radius(cx))
+                .cursor_pointer()
+                .when(on, |d| d.bg(color(cx, T::AccentSubtle)).text_color(accent))
+                .when(!on, |d| d.hover(move |s| s.bg(hover)))
+        };
+        let rows: Vec<gpui_kit::AnyElement> = if searching {
+            ns_search(&self.namespaces, &query)
+                .into_iter()
+                .take(200)
+                .cloned()
+                .enumerate()
+                .map(|(i, ns)| {
+                    let on = active.as_deref() == Some(ns.path.as_str());
+                    row(SharedString::from(format!("f-ns-hit-{i}")), on, cx)
+                        .child(div().min_w_0().truncate().child(ns.path.clone()))
+                        .on_click(cx.listener(move |p, _, window, cx| {
+                            // The tree opens where the match sits.
+                            ns_parent(&ns.path).clone_into(&mut p.ns_dir);
+                            p.pick_namespace(ns.clone(), window, cx);
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            ns_level(&self.namespaces, &self.ns_dir)
+                .into_iter()
+                .enumerate()
+                .map(|(i, node)| {
+                    let on = active.as_deref() == Some(node.path.as_str());
+                    // The picked namespace lies below this group.
+                    let holds = active
+                        .as_deref()
+                        .is_some_and(|a| a.starts_with(&format!("{}/", node.path)));
+                    let below = match node.below {
+                        0 => String::new(),
+                        1 => "1 subgroup".to_owned(),
+                        n => format!("{n} subgroups"),
+                    };
+                    row(SharedString::from(format!("f-ns-{i}")), on, cx)
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(12.0))
+                                .text_color(muted)
+                                .child(if node.below > 0 { "▸" } else { "" }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(node.namespace.is_none(), |d| d.text_color(muted))
+                                .when(holds, |d| d.text_color(accent))
+                                .child(node.name.clone()),
+                        )
+                        .child(div().flex_none().text_xs().text_color(muted).child(below))
+                        .on_click(cx.listener(move |p, _, window, cx| {
+                            if node.below > 0 {
+                                p.ns_dir.clone_from(&node.path);
+                            }
+                            match &node.namespace {
+                                Some(ns) => p.pick_namespace(ns.clone(), window, cx),
+                                None => cx.notify(),
+                            }
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        };
+        let empty = rows.is_empty() && searching;
+        // The way back up: the top level, then each group of the open path.
+        let mut crumbs = vec![(String::new(), "All".to_owned())];
+        let mut at = String::new();
+        for part in self.ns_dir.split('/').filter(|p| !p.is_empty()) {
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(part);
+            crumbs.push((at.clone(), part.to_owned()));
+        }
+        let last = crumbs.len() - 1;
+        let subtle = color(cx, T::FgSubtle);
+        let crumbs: Vec<gpui_kit::AnyElement> = crumbs
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, (path, name))| {
+                let sep = (i > 0).then(|| div().text_color(subtle).child("/").into_any_element());
+                let crumb = if i == last {
+                    div().child(name).into_any_element()
+                } else {
+                    div()
+                        .id(SharedString::from(format!("f-ns-up-{i}")))
+                        .cursor_pointer()
+                        .text_color(accent)
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            p.ns_dir.clone_from(&path);
+                            cx.notify();
+                        }))
+                        .child(name)
+                        .into_any_element()
+                };
+                sep.into_iter().chain([crumb])
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Input::new(&self.ns_filter))
+            .when(!searching, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .children(crumbs),
+                )
+            })
+            .child(
+                div()
+                    .id("f-namespaces")
+                    .max_h(px(180.0))
+                    .overflow_y_scrollbar()
+                    .children(rows)
+                    .when(empty, |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("No group matches"),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// Clone from an account: account, namespace, repositories.
     #[allow(clippy::too_many_lines)] // declarative element tree
     fn render_clone_account(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -2244,6 +2409,7 @@ impl ForgePanel {
                 ))
                 .into_any_element();
         }
+        let ns_list = self.render_namespaces(cx);
         let account_chips = self.accounts.clone().into_iter().enumerate().map(|(i, a)| {
             let active = self.account.as_ref() == Some(&a);
             chip(
@@ -2254,23 +2420,6 @@ impl ForgePanel {
             )
             .on_click(cx.listener(move |p, _, window, cx| p.pick_account(a.clone(), window, cx)))
         });
-        let ns_chips = self
-            .namespaces
-            .clone()
-            .into_iter()
-            .enumerate()
-            .map(|(i, n)| {
-                let active = self.namespace.as_ref() == Some(&n);
-                chip(
-                    SharedString::from(format!("f-ns-{i}")),
-                    n.path.clone(),
-                    active,
-                    cx,
-                )
-                .on_click(
-                    cx.listener(move |p, _, window, cx| p.pick_namespace(n.clone(), window, cx)),
-                )
-            });
         let query = self.filter.read(cx).value().to_lowercase();
         let repos = self
             .repos
@@ -2316,7 +2465,7 @@ impl ForgePanel {
             .min_h_0()
             .child(div().flex().flex_wrap().gap_1().children(account_chips))
             .child(section("USER, ORGANIZATION OR GROUP", cx))
-            .child(div().flex().flex_wrap().gap_1().children(ns_chips))
+            .child(ns_list)
             .child(section("REPOSITORIES (click to select)", cx))
             .child(Input::new(&self.filter))
             .child(
@@ -2466,5 +2615,142 @@ impl Render for ForgePanel {
                     .map(|e| div().text_color(color(cx, T::StatusError)).child(e)),
             )
             .children(report)
+    }
+}
+
+// ----- the namespace tree --------------------------------------------------
+
+/// One entry at a level of the namespace tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NsNode {
+    /// Full path (`group/sub`).
+    path: String,
+    /// Last segment of the path.
+    name: String,
+    /// The namespace at this path: none for a group one only reaches
+    /// through (a member of `group/sub` only).
+    namespace: Option<Namespace>,
+    /// How many namespaces lie below.
+    below: usize,
+}
+
+/// The path of the group holding `path` (empty at the top level).
+fn ns_parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+/// The entries right under `dir` (empty: the top level): the user first,
+/// then by name.
+fn ns_level(namespaces: &[Namespace], dir: &str) -> Vec<NsNode> {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut nodes: Vec<NsNode> = Vec::new();
+    for ns in namespaces {
+        let Some(rest) = ns.path.strip_prefix(&prefix).filter(|r| !r.is_empty()) else {
+            continue;
+        };
+        let (name, deeper) = match rest.split_once('/') {
+            Some((name, _)) => (name, true),
+            None => (rest, false),
+        };
+        let path = format!("{prefix}{name}");
+        let at = if let Some(at) = nodes.iter().position(|n| n.path == path) {
+            at
+        } else {
+            nodes.push(NsNode {
+                path,
+                name: name.to_owned(),
+                namespace: None,
+                below: 0,
+            });
+            nodes.len() - 1
+        };
+        if deeper {
+            nodes[at].below += 1;
+        } else {
+            nodes[at].namespace = Some(ns.clone());
+        }
+    }
+    nodes.sort_by_key(|n| {
+        let user = n
+            .namespace
+            .as_ref()
+            .is_some_and(|ns| ns.kind == NamespaceKind::User);
+        (!user, n.name.to_lowercase())
+    });
+    nodes
+}
+
+/// The namespaces whose path holds every keyword of `query` (any case),
+/// by path.
+fn ns_search<'a>(namespaces: &'a [Namespace], query: &str) -> Vec<&'a Namespace> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut hits: Vec<&Namespace> = namespaces
+        .iter()
+        .filter(|ns| {
+            let path = ns.path.to_lowercase();
+            words.iter().all(|w| path.contains(w.as_str()))
+        })
+        .collect();
+    hits.sort_by_key(|ns| ns.path.to_lowercase());
+    hits
+}
+
+#[cfg(test)]
+mod ns_tests {
+    use super::*;
+
+    fn ns(path: &str, kind: NamespaceKind) -> Namespace {
+        Namespace {
+            path: path.into(),
+            kind,
+        }
+    }
+
+    fn all() -> Vec<Namespace> {
+        vec![
+            ns("zeta", NamespaceKind::Group),
+            ns("zeta/audio", NamespaceKind::Group),
+            ns("zeta/audio/dsp", NamespaceKind::Group),
+            ns("Alpha", NamespaceKind::Group),
+            ns("me", NamespaceKind::User),
+            ns("hidden/team", NamespaceKind::Group),
+        ]
+    }
+
+    #[test]
+    fn top_level_puts_the_user_first_and_keeps_reach_through_groups() {
+        let level = ns_level(&all(), "");
+        let names: Vec<&str> = level.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["me", "Alpha", "hidden", "zeta"]);
+        assert!(level[2].namespace.is_none());
+        assert_eq!(level[2].below, 1);
+        assert_eq!(level[3].below, 2);
+    }
+
+    #[test]
+    fn a_level_lists_what_is_right_under_the_group() {
+        let level = ns_level(&all(), "zeta");
+        assert_eq!(level.len(), 1);
+        assert_eq!(level[0].path, "zeta/audio");
+        assert_eq!(level[0].below, 1);
+        assert!(level[0].namespace.is_some());
+        assert!(ns_level(&all(), "zeta/audio/dsp").is_empty());
+    }
+
+    #[test]
+    fn search_needs_every_keyword_in_any_case() {
+        let all = all();
+        let hits: Vec<&str> = ns_search(&all, "ZETA dsp")
+            .iter()
+            .map(|n| n.path.as_str())
+            .collect();
+        assert_eq!(hits, ["zeta/audio/dsp"]);
+        assert_eq!(ns_search(&all, "a").len(), 5);
+        assert_eq!(ns_parent("zeta/audio/dsp"), "zeta/audio");
+        assert_eq!(ns_parent("zeta"), "");
     }
 }
