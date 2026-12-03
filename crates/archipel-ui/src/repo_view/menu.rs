@@ -74,6 +74,13 @@ pub(super) enum MenuAction {
     /// or branch once its commits are read.
     InteractiveRebase(String),
     Reset(Oid, ResetMode),
+    /// Moves local `branch` to `target`, the tip of `remote` it diverged
+    /// from (rewritten there, e.g. force-pushed), and checks it out.
+    ResetToRemote {
+        branch: String,
+        remote: String,
+        target: Oid,
+    },
     Merge(String),
     Rebase(String),
     /// Checks out local branch `into`, then merges `rev` into it.
@@ -137,6 +144,11 @@ impl MenuAction {
             Self::Reset(oid, ResetMode::Hard) => Some(format!(
                 "Reset the current branch to {} and discard every uncommitted change?",
                 oid.short(SHORT_OID)
+            )),
+            Self::ResetToRemote { branch, remote, .. } => Some(format!(
+                "{branch} and {remote} have diverged ({remote} was rewritten?). Reset {branch} \
+                 to {remote}? Uncommitted changes are kept; commits only {branch} has are \
+                 reachable through Undo afterwards."
             )),
             Self::DeleteBranch(name, DeleteMode::Force) => Some(format!(
                 "Delete {name} even though it is not merged? Its unmerged commits are only \
@@ -964,6 +976,23 @@ impl RepoView {
                     format!("Reset to {}", oid.short(SHORT_OID)),
                     cx,
                     move |a, p, _| a.reset(p, &oid.to_hex(), mode),
+                );
+            }
+            MenuAction::ResetToRemote {
+                branch,
+                remote,
+                target,
+            } => {
+                if self.guard_checkout(&CheckoutTarget::Branch(branch.clone()), cx) {
+                    return;
+                }
+                self.run_noted(
+                    OpClass::Write,
+                    format!("Reset {branch} to {remote}"),
+                    cx,
+                    Box::new(move |a, p, _| {
+                        a.reset_branch_to(p, &branch, target).map(|o| o.note())
+                    }),
                 );
             }
             MenuAction::Merge(rev) => {

@@ -509,25 +509,76 @@ impl RepoActions {
         branch: &str,
         target: Oid,
     ) -> Result<(CheckoutOutcome, BranchSync), OpError> {
+        let sync = self.branch_sync(repo, branch, target)?;
+        if sync == BranchSync::FastForwarded {
+            // Moved before the switch: a mere ref update while the branch
+            // is not checked out, and the checkout then carries the
+            // uncommitted changes as usual.
+            self.fast_forward(repo, branch, target)?;
+        }
+        let outcome = self.checkout_autostash(repo, &CheckoutTarget::Branch(branch.to_owned()))?;
+        Ok((outcome, sync))
+    }
+
+    /// Where local `branch` stands against `target` (the tip of its remote
+    /// counterpart), without changing anything: `FastForwarded` means it is
+    /// behind and could be.
+    pub fn branch_sync(
+        &self,
+        repo: &RepoPath,
+        branch: &str,
+        target: Oid,
+    ) -> Result<BranchSync, OpError> {
         let current = self
             .git
             .refs
             .resolve(repo, &branch_ref(branch))?
             .ok_or_else(|| OpError::Refused(format!("no branch {branch}")))?;
         let history = &self.git.history;
-        let sync = if current == target || history.is_ancestor(repo, target, current)? {
-            BranchSync::UpToDate
-        } else if history.is_ancestor(repo, current, target)? {
-            // Moved before the switch: a mere ref update while the branch
-            // is not checked out, and the checkout then carries the
-            // uncommitted changes as usual.
-            self.fast_forward(repo, branch, target)?;
-            BranchSync::FastForwarded
-        } else {
-            BranchSync::Diverged
-        };
-        let outcome = self.checkout_autostash(repo, &CheckoutTarget::Branch(branch.to_owned()))?;
-        Ok((outcome, sync))
+        Ok(
+            if current == target || history.is_ancestor(repo, target, current)? {
+                BranchSync::UpToDate
+            } else if history.is_ancestor(repo, current, target)? {
+                BranchSync::FastForwarded
+            } else {
+                BranchSync::Diverged
+            },
+        )
+    }
+
+    /// Moves local `branch` to `target` whatever their histories (the
+    /// remote branch was rewritten, e.g. force-pushed after a rebase), then
+    /// checks it out. Uncommitted changes are kept: the checked-out branch
+    /// is reset with `--keep` (refused when they would be lost), another
+    /// one is moved before the switch, which carries them as usual. The
+    /// commits only `branch` had stay reachable through Undo.
+    pub fn reset_branch_to(
+        &self,
+        repo: &RepoPath,
+        branch: &str,
+        target: Oid,
+    ) -> Result<CheckoutOutcome, OpError> {
+        if self.git.status.summary(repo)?.head.branch() == Some(branch) {
+            self.reset(repo, &target.to_hex(), ResetMode::Keep)?;
+            return Ok(CheckoutOutcome::Switched);
+        }
+        let name = branch_ref(branch);
+        let current = self
+            .git
+            .refs
+            .resolve(repo, &name)?
+            .ok_or_else(|| OpError::Refused(format!("no branch {branch}")))?;
+        let rec = Recording::new(
+            OperationKind::Reset,
+            format!("Reset {branch} to {}", target.short(8)),
+        )
+        .with_refs([name.clone()]);
+        self.journal.record(repo, rec, || {
+            self.git
+                .ref_writer
+                .update_ref(repo, &name, Some(target), Some(current))
+        })?;
+        self.checkout_autostash(repo, &CheckoutTarget::Branch(branch.to_owned()))
     }
 
     fn switch_autostash(

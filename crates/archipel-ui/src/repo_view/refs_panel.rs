@@ -749,7 +749,7 @@ fn render_ref_row(
                 })
                 .on_click(cx.listener(move |v, e: &ClickEvent, window, cx| {
                     if e.click_count() > 1 {
-                        v.checkout_ref(&tip, cx);
+                        v.checkout_ref(&tip, window, cx);
                     } else {
                         v.focus.focus(window, cx);
                         v.jump_to(tip.target, cx);

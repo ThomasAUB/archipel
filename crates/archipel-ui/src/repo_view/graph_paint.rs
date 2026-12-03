@@ -354,10 +354,10 @@ impl RepoView {
                     // checks out this ref rather than the row's preferred one.
                     .on_click({
                         let tip = tip.clone();
-                        cx.listener(move |v, e: &ClickEvent, _, cx| {
+                        cx.listener(move |v, e: &ClickEvent, window, cx| {
                             if e.click_count() > 1 {
                                 cx.stop_propagation();
-                                v.checkout_ref(&tip, cx);
+                                v.checkout_ref(&tip, window, cx);
                             }
                         })
                     })
@@ -442,7 +442,7 @@ impl RepoView {
                 v.focus.focus(window, cx);
                 let m = e.modifiers();
                 if e.click_count() > 1 {
-                    v.checkout_row(index, oid, cx);
+                    v.checkout_row(index, oid, window, cx);
                 } else if m.shift {
                     v.select_commit_span(index, oid, cx);
                 } else if m.control || m.platform {

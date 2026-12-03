@@ -4,7 +4,7 @@
 use archipel_model::refs::{RefKind, RefTip};
 use archipel_model::requests::{CheckoutTarget, DeleteMode, StashApplyMode};
 use archipel_model::{Oid, RepoPath};
-use archipel_ops::{OpClass, OpContext, OpError, RepoActions};
+use archipel_ops::{BranchSync, OpClass, OpContext, OpError, RepoActions};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
 
@@ -49,8 +49,15 @@ impl RepoView {
     /// A remote branch with a local counterpart checks out that local
     /// branch, fast-forwarded to the remote tip when behind; when that local
     /// branch tracks another branch, nothing is checked out and the status
-    /// points to the ref's menu, which offers the choices.
-    pub(super) fn checkout_ref(&mut self, tip: &RefTip, cx: &mut Context<Self>) {
+    /// points to the ref's menu, which offers the choices. When the local
+    /// branch diverged from the remote one (rewritten there), resetting it
+    /// to the remote tip is offered.
+    pub(super) fn checkout_ref(
+        &mut self,
+        tip: &RefTip,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((branch, upstream)) = CheckoutTarget::diverted(tip, |b| self.local(b)) {
             self.status = Some(format!(
                 "{branch} tracks {upstream}, not {}: right-click {} to check it out detached \
@@ -62,11 +69,44 @@ impl RepoView {
         }
         match CheckoutTarget::for_ref(tip, |b| self.local(b)) {
             Some(CheckoutTarget::Branch(branch)) if tip.kind == RefKind::RemoteBranch => {
-                self.checkout_updated(branch, tip.target, cx);
+                self.checkout_or_reset(branch, tip.name.clone(), tip.target, window, cx);
             }
             Some(target) => self.checkout(target, cx),
             None => {}
         }
+    }
+
+    /// Checks out local `branch` updated to `target`, the tip of `remote`;
+    /// when they diverged, asks whether to reset `branch` to it instead.
+    fn checkout_or_reset(
+        &mut self,
+        branch: String,
+        remote: String,
+        target: Oid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let actions = self.core.repo_actions().clone();
+        let path = self.path.clone();
+        let check = branch.clone();
+        let task = cx.background_spawn(async move { actions.branch_sync(&path, &check, target) });
+        cx.spawn_in(window, async move |this, cx| {
+            let sync = task.await;
+            let _ = this.update_in(cx, |v, window, cx| match sync {
+                Ok(BranchSync::Diverged) => v.choose(
+                    MenuAction::ResetToRemote {
+                        branch,
+                        remote,
+                        target,
+                    },
+                    window,
+                    cx,
+                ),
+                // An error shows when the checkout runs into it too.
+                _ => v.checkout_updated(branch, target, cx),
+            });
+        })
+        .detach();
     }
 
     /// Checks out local `branch`, fast-forwarded to `target` when behind.
@@ -92,7 +132,13 @@ impl RepoView {
     /// Checks out commit `oid`, shown at graph row `row`: through a branch
     /// pointing at it when there is one, detached otherwise. Does nothing
     /// when the row now holds another commit (the graph was reloaded).
-    pub(super) fn checkout_row(&mut self, row: u32, oid: Oid, cx: &mut Context<Self>) {
+    pub(super) fn checkout_row(
+        &mut self,
+        row: u32,
+        oid: Oid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(graph_row) = self
             .graph
             .as_ref()
@@ -109,7 +155,7 @@ impl RepoView {
             && let Some(remote) = refs.iter().find(|t| t.kind == RefKind::RemoteBranch)
         {
             let remote = remote.clone();
-            self.checkout_ref(&remote, cx);
+            self.checkout_ref(&remote, window, cx);
             return;
         }
         let target = CheckoutTarget::for_commit(graph_row.oid, &graph_row.refs, |b| self.local(b));
