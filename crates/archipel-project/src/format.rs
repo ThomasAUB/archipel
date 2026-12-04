@@ -31,6 +31,7 @@
 //!                       # relative to this file ("assets/logo.svg")
 //! conventional_commits = "auto"  # commit helper: "auto", "on" or "off"
 //! conventional_types = ["feat", "fix", "deps"]  # default: the usual ones
+//! conventional_emoji = true      # commit as `feat: ✨ …` (default: false)
 //!
 //! release_tag_format = "v{version}"   # default: detected from past tags
 //! release_notes_template = "{notes}\n\nThanks to all contributors."
@@ -123,6 +124,8 @@ struct SettingsV1 {
     conventional_commits: ConventionalCommits,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     conventional_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    conventional_emoji: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release_tag_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +354,7 @@ impl From<SettingsV1> for ProjectSettings {
                 .map(|t| t.trim().to_owned())
                 .filter(|t| !t.is_empty())
                 .collect(),
+            conventional_emoji: raw.conventional_emoji,
             release_tag_format: non_empty(raw.release_tag_format),
             release_notes_template: non_empty(raw.release_notes_template),
             release_draft: raw.release_draft,
@@ -371,6 +375,7 @@ impl From<&ProjectSettings> for SettingsV1 {
             icon: settings.icon.clone(),
             conventional_commits: settings.conventional_commits,
             conventional_types: settings.conventional_types.clone(),
+            conventional_emoji: settings.conventional_emoji,
             templates: settings
                 .message_templates
                 .iter()

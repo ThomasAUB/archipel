@@ -626,6 +626,7 @@ impl App {
         let (to, from) = (&mut s.def.settings, fresh.settings);
         to.conventional_commits = from.conventional_commits;
         to.conventional_types = from.conventional_types;
+        to.conventional_emoji = from.conventional_emoji;
         to.release_tag_format = from.release_tag_format;
         to.release_notes_template = from.release_notes_template;
         to.release_draft = from.release_draft;

@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use archipel_app::forge::{ForgeStatus, pick_remote};
+use archipel_app::message::with_emoji;
 use archipel_app::{App as Core, Command};
 use archipel_model::changes::{ChangeKind, FileChange, FileState};
 use archipel_model::ports::{DiffSide, RemoteInfo};
@@ -413,6 +414,11 @@ pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut C
         v.report("Stage files first".into(), cx);
         return;
     }
+    let emoji = v
+        .core()
+        .project()
+        .is_some_and(|(_, def)| def.settings.conventional_emoji);
+    let message = if emoji { with_emoji(&message) } else { message };
     let amend = std::mem::take(&mut v.panel().amend);
     v.panel().amend_prefill = None;
     let mode = if amend {

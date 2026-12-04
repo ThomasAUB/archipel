@@ -82,6 +82,52 @@ pub fn with_ticket(message: &str, ticket: Option<&str>) -> String {
     }
 }
 
+/// The emoji of each Conventional Commits type, after
+/// <https://gist.github.com/parmentf/359667bf23e08a1bd8241fbf47ecdef0>
+/// (`revert`, missing there, takes gitmoji's).
+pub const TYPE_EMOJI: &[(&str, &str)] = &[
+    ("feat", "✨"),
+    ("fix", "🐛"),
+    ("docs", "📚"),
+    ("style", "💎"),
+    ("refactor", "🔨"),
+    ("perf", "🚀"),
+    ("test", "🚨"),
+    ("build", "📦"),
+    ("ci", "👷"),
+    ("chore", "🔧"),
+    ("revert", "⏪"),
+];
+
+/// The emoji of the Conventional Commits type `kind` (`None` for a type
+/// without one, like a project's own `deps`).
+#[must_use]
+pub fn type_emoji(kind: &str) -> Option<&'static str> {
+    TYPE_EMOJI
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(kind))
+        .map(|&(_, e)| e)
+}
+
+/// Adds the emoji of the type after `message`'s Conventional Commits
+/// header (`feat(ui): ✨ add chips`), so the header still parses. Left as
+/// is: a message without header or description, a type without emoji, and
+/// a description already starting with an emoji of [`TYPE_EMOJI`].
+#[must_use]
+pub fn with_emoji(message: &str) -> String {
+    let Some(h) = parse_header(message) else {
+        return message.to_owned();
+    };
+    let Some(emoji) = type_emoji(h.kind) else {
+        return message.to_owned();
+    };
+    let has_one = TYPE_EMOJI.iter().any(|(_, e)| h.description.starts_with(e));
+    if h.description.is_empty() || has_one {
+        return message.to_owned();
+    }
+    format!("{}{emoji} {}", h.prefix(), &message[h.prefix_len..])
+}
+
 /// A commit message template.
 pub trait MessageTemplate: Send + Sync {
     /// Template name shown in the picker.
@@ -715,6 +761,35 @@ mod tests {
             FixedTicket("OPS-1".into()).ticket(None).as_deref(),
             Some("OPS-1")
         );
+    }
+
+    #[test]
+    fn the_emoji_goes_after_the_header() {
+        assert_eq!(with_emoji("feat(ui): add chips"), "feat(ui): ✨ add chips");
+        assert_eq!(
+            with_emoji(
+                "fix!: crash
+
+body"
+            ),
+            "fix!: 🐛 crash
+
+body"
+        );
+        assert_eq!(with_emoji("ci:spaces"), "ci: 👷 spaces");
+        // Already there, or nothing to add it to.
+        assert_eq!(with_emoji("feat: ✨ add"), "feat: ✨ add");
+        assert_eq!(with_emoji("fix: ✨ odd but kept"), "fix: ✨ odd but kept");
+        assert_eq!(with_emoji("feat: "), "feat: ");
+        assert_eq!(with_emoji("deps: bump"), "deps: bump");
+        assert_eq!(with_emoji("Add chips"), "Add chips");
+        // A ticket stays after the emoji; the header still parses.
+        let m = with_emoji(&with_ticket("feat: add", Some("JIRA-1")));
+        assert_eq!(m, "feat: ✨ JIRA-1 add");
+        assert_eq!(parse_header(&m).map(|h| h.kind), Some("feat"));
+        for t in DEFAULT_TYPES {
+            assert!(type_emoji(t).is_some(), "{t} has no emoji");
+        }
     }
 
     #[test]

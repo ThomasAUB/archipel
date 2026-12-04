@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use archipel_app::App as Core;
-use archipel_app::message::{extractor_for, with_ticket};
+use archipel_app::message::{extractor_for, with_emoji, with_ticket};
 use archipel_model::RepoPath;
 use archipel_ops::{CommitOptions, CommitPlan, Outcome};
 use archipel_theme::ColorToken as T;
@@ -137,7 +137,10 @@ impl CommitPanel {
             .find(|t| t.selected)
             .and_then(|t| t.branch.clone());
         let ticket = extractor_for(&settings).and_then(|x| x.ticket(branch.as_deref()));
-        let message = with_ticket(&self.message.read(cx).value(), ticket.as_deref());
+        let mut message = with_ticket(&self.message.read(cx).value(), ticket.as_deref());
+        if settings.conventional_emoji {
+            message = with_emoji(&message);
+        }
         let options = CommitOptions {
             push_after: self.push_after,
             require_same_branch: settings.require_same_branch,

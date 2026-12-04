@@ -43,4 +43,16 @@ impl App {
         self.emit(AppEvent::UiStateChanged);
         Ok(())
     }
+
+    /// Adds or stops adding the emoji of the Conventional Commits type to
+    /// commit messages.
+    pub(super) fn toggle_conventional_emoji(&self) -> Result<(), AppError> {
+        self.edit_definition(|s| {
+            let on = &mut s.def.settings.conventional_emoji;
+            *on = !*on;
+            Some(())
+        })?;
+        self.emit(AppEvent::UiStateChanged);
+        Ok(())
+    }
 }

@@ -185,6 +185,7 @@ impl App {
             Command::SetIcon(icon) => self.set_icon(icon)?,
             Command::SetConventionalCommits(mode) => self.set_conventional_commits(mode)?,
             Command::SetConventionalTypes(types) => self.set_conventional_types(types)?,
+            Command::ToggleConventionalEmoji => self.toggle_conventional_emoji()?,
             Command::SetConventionalOverride(repo, shown) => {
                 self.update_ui_state(|ui| ui.set_conventional_override(repo, shown));
             }
