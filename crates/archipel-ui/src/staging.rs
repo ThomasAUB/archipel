@@ -24,7 +24,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, EventEmitter, FocusHandle, SharedString, Stateful,
+    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, SharedString, Stateful,
     Subscription, Window, div, px,
 };
 
@@ -35,12 +35,14 @@ use crate::file_edit::FileEdit;
 use crate::forge_panel::ForgeTab;
 use crate::ignore::{self, IgnoreDialog};
 use crate::image_view::compare::ImageDiff;
+use crate::keys::fixed_label;
 use crate::merge_view::MergeEdit;
 use crate::theme::{color, row_height};
 use crate::widgets::{
     ClickIf as _, Slot as _, TextTooltip, button, check, icon_button, icon_text_button, list_row,
     primary_button, section, steady_button, steady_icon_button,
 };
+use crate::workspace::RunAction;
 
 /// Height of the branch switcher list before it scrolls.
 const BRANCH_LIST_HEIGHT: f32 = 160.0;
@@ -88,8 +90,12 @@ pub(crate) fn submit_job<V: 'static>(
 /// The panel's own state, held by each view showing it.
 #[allow(clippy::struct_excessive_bools)] // independent toggles of the panel and its diff
 pub struct Panel {
-    /// The commit message, subject then body; Ctrl+Enter commits.
-    message: Entity<TextareaState>,
+    /// The subject line of the commit message; Enter commits, Shift+Enter
+    /// goes to the body.
+    subject: Entity<InputState>,
+    /// The body of the commit message, under the subject (the blank line
+    /// between them is added on commit); Ctrl+Enter commits.
+    body: Entity<TextareaState>,
     /// Whether the next commit amends.
     amend: bool,
     /// The message of the commit to amend, pre-filled when Amend was
@@ -134,7 +140,7 @@ pub struct Panel {
     push_choice: Option<PushChoice>,
     /// The Conventional Commits helper of the commit box.
     pub(crate) conventional: Conventional,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Panel {
@@ -143,30 +149,38 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Self {
-        let message = cx.new(|cx| {
+        let subject = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("Summary ({} to commit)", fixed_label("enter")))
+        });
+        let body = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 12)
-                .submit_on_enter(true)
-                .placeholder("Commit message (Shift+Enter for a new line)")
+                .placeholder(format!(
+                    "Description, optional ({} to commit)",
+                    fixed_label("ctrl-enter")
+                ))
         });
         let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("New branch name"));
         let subscriptions = [
             cx.subscribe_in(
-                &message,
+                &subject,
                 window,
-                |v: &mut V, _, event: &InputEvent, window, cx| {
-                    // Shift+Enter breaks the line, so a body can follow the
-                    // subject.
-                    match event {
-                        InputEvent::PressEnter { shift: false, .. } => {
-                            commit(v, false, window, cx);
-                        }
-                        // The lint line follows the message.
-                        InputEvent::Change if v.panel().conventional.enabled() => cx.notify(),
-                        _ => {}
+                |v: &mut V, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { shift: true, .. } => {
+                        v.panel().body.update(cx, |b, cx| b.focus(window, cx));
                     }
+                    InputEvent::PressEnter { .. } => commit(v, false, window, cx),
+                    // The chips and the lint line follow the message.
+                    InputEvent::Change if v.panel().conventional.enabled() => cx.notify(),
+                    _ => {}
                 },
             ),
+            cx.subscribe_in(&body, window, |v: &mut V, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) && v.panel().conventional.enabled() {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(
                 &branch_input,
                 window,
@@ -178,7 +192,8 @@ impl Panel {
             ),
         ];
         Self {
-            message,
+            subject,
+            body,
             amend: false,
             amend_prefill: None,
             armed: Armed::default(),
@@ -211,10 +226,47 @@ impl Panel {
         self.summary.as_ref()
     }
 
-    /// The commit message box.
-    pub(crate) fn message(&self) -> &Entity<TextareaState> {
-        &self.message
+    /// The subject line box of the commit message.
+    pub(crate) fn subject(&self) -> &Entity<InputState> {
+        &self.subject
     }
+
+    /// The commit message typed: the subject, then the body after a blank
+    /// line.
+    pub(crate) fn message(&self, cx: &App) -> String {
+        join_message(&self.subject.read(cx).value(), &self.body.read(cx).value())
+    }
+
+    /// Puts `message` in the boxes: its first line in the subject's, the
+    /// rest (past the blank line) in the body's.
+    fn set_message(&self, message: &str, window: &mut Window, cx: &mut App) {
+        let (subject, body) = split_message(message);
+        self.subject
+            .update(cx, |s, cx| s.set_value(subject, window, cx));
+        self.body.update(cx, |b, cx| b.set_value(body, window, cx));
+    }
+}
+
+/// A commit message of `subject` and `body`: the body after a blank line,
+/// none when it is empty.
+fn join_message(subject: &str, body: &str) -> String {
+    let subject = subject.trim();
+    let body = body.trim_end().trim_start_matches(['\n', '\r']);
+    if body.trim().is_empty() {
+        subject.to_owned()
+    } else {
+        format!("{subject}\n\n{body}")
+    }
+}
+
+/// A commit message split into its subject (the first line) and its body
+/// (the lines after it, without the blank ones it starts with).
+fn split_message(message: &str) -> (String, String) {
+    let (subject, rest) = message.split_once('\n').unwrap_or((message, ""));
+    (
+        subject.trim_end().to_owned(),
+        rest.trim_start_matches(['\n', '\r']).trim_end().to_owned(),
+    )
 }
 
 /// The repo was refreshed: keeps its summary, reloads the open switcher.
@@ -347,9 +399,13 @@ pub(crate) fn arm_discard<V: Staging>(
 
 /// Commits the staged files (or amends), then pushes when `push`.
 pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut Context<V>) {
-    let message = v.panel().message.read(cx).value().to_string();
-    if message.trim().is_empty() {
+    let message = v.panel().message(cx);
+    if message.is_empty() {
         v.report("Write a commit message first".into(), cx);
+        return;
+    }
+    if message.starts_with('\n') {
+        v.report("Write a summary line first".into(), cx);
         return;
     }
     let staged = v.changes().iter().any(FileChange::is_staged);
@@ -364,10 +420,7 @@ pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut C
     } else {
         CommitMode::New
     };
-    v.panel()
-        .message
-        .clone()
-        .update(cx, |m, cx| m.set_value("", window, cx));
+    v.panel().set_message("", window, cx);
     let (label, class) = if push {
         ("Commit and push", OpClass::Network)
     } else {
@@ -390,11 +443,10 @@ pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut C
 fn toggle_amend<V: Staging>(v: &mut V, window: &mut Window, cx: &mut Context<V>) {
     let panel = v.panel();
     panel.amend = !panel.amend;
-    let message = panel.message.clone();
-    let current = message.read(cx).value().to_string();
+    let current = panel.message(cx);
     if !panel.amend {
         if panel.amend_prefill.take().is_some_and(|m| m == current) {
-            message.update(cx, |m, cx| m.set_value("", window, cx));
+            panel.set_message("", window, cx);
         }
         cx.notify();
         return;
@@ -421,15 +473,13 @@ fn toggle_amend<V: Staging>(v: &mut V, window: &mut Window, cx: &mut Context<V>)
             Ok(text) => {
                 let panel = v.panel();
                 // Amend unchecked, or the user typed, meanwhile.
-                let message = panel.message.clone();
-                if !panel.amend || !message.read(cx).value().trim().is_empty() {
+                if !panel.amend || !panel.message(cx).is_empty() {
                     return;
                 }
-                panel.amend_prefill = Some(text.clone());
-                message.update(cx, |m, cx| {
-                    m.set_value(text, window, cx);
-                    m.focus(window, cx);
-                });
+                panel.set_message(&text, window, cx);
+                // As read back from the boxes, to tell whether it is edited.
+                panel.amend_prefill = Some(panel.message(cx));
+                panel.subject.update(cx, |s, cx| s.focus(window, cx));
                 cx.notify();
             }
             Err(e) => v.report(format!("Amend: {e}"), cx),
@@ -1400,7 +1450,8 @@ fn file_row<V: Staging>(
 /// The commit message (with the Conventional Commits chips above it and
 /// its lint line under it, when shown; their toggle always), Amend and the commit buttons.
 fn commit_box<V: Staging>(v: &mut V, amend: bool, cx: &mut Context<V>) -> AnyElement {
-    let message = v.panel().message.clone();
+    let subject = v.panel().subject.clone();
+    let body = v.panel().body.clone();
     let chips = conventional::render_chips(v, cx);
     let lint = conventional::render_lint(v, cx);
     div()
@@ -1410,8 +1461,18 @@ fn commit_box<V: Staging>(v: &mut V, amend: bool, cx: &mut Context<V>) -> AnyEle
         .gap_2()
         .border_t_1()
         .border_color(color(cx, T::BorderSubtle))
+        // Ctrl+Enter in the boxes commits here rather than opening the
+        // commit panel.
+        .on_action(cx.listener(|v: &mut V, a: &RunAction, window, cx| {
+            if a.0 == "commit.submit" {
+                commit(v, false, window, cx);
+            } else {
+                cx.propagate();
+            }
+        }))
         .child(chips)
-        .child(Textarea::new(&message))
+        .child(Input::new(&subject))
+        .child(Textarea::new(&body))
         .children(lint)
         .child(
             div()
@@ -1449,6 +1510,31 @@ mod tests {
     use archipel_model::{ChangeCounts, ChangedFiles, HeadState, Timestamp};
 
     use super::*;
+
+    #[test]
+    fn the_message_is_the_subject_then_the_body_after_a_blank_line() {
+        assert_eq!(join_message(" fix: typo ", ""), "fix: typo");
+        assert_eq!(join_message("fix: typo", "\n  \n"), "fix: typo");
+        assert_eq!(
+            join_message("feat: x", "\nWhy.\n\n- a\n- b\n"),
+            "feat: x\n\nWhy.\n\n- a\n- b"
+        );
+        assert_eq!(join_message("", "body only"), "\n\nbody only");
+        assert_eq!(join_message("", ""), "");
+    }
+
+    #[test]
+    fn a_message_splits_back_into_subject_and_body() {
+        let split = split_message;
+        assert_eq!(split("fix: typo\n"), ("fix: typo".into(), String::new()));
+        assert_eq!(
+            split("feat: x\r\n\r\nWhy.\n\n- a\n"),
+            ("feat: x".into(), "Why.\n\n- a".into())
+        );
+        let message = "feat: x\n\nWhy.\n\n- a";
+        let (s, b) = split_message(message);
+        assert_eq!(join_message(&s, &b), message);
+    }
 
     #[test]
     fn push_choice_offers_origin_first_and_only_among_several_remotes() {
