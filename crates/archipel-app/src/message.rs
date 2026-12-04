@@ -128,6 +128,30 @@ pub fn with_emoji(message: &str) -> String {
     format!("{}{emoji} {}", h.prefix(), &message[h.prefix_len..])
 }
 
+/// Adds (`on`) or removes the emoji of the type after `message`'s
+/// Conventional Commits header, replacing one of another type: what the
+/// type chips do as they set the type. A message without header is
+/// returned as is; one whose type has no emoji only loses its emoji.
+#[must_use]
+pub fn set_emoji(message: &str, on: bool) -> String {
+    let Some(h) = parse_header(message) else {
+        return message.to_owned();
+    };
+    let rest = without_emoji(&message[h.prefix_len..]);
+    match type_emoji(h.kind).filter(|_| on) {
+        Some(emoji) => format!("{}{emoji} {rest}", h.prefix()),
+        None => format!("{}{rest}", h.prefix()),
+    }
+}
+
+/// `text` without a leading emoji of [`TYPE_EMOJI`] and the spaces after.
+fn without_emoji(text: &str) -> &str {
+    TYPE_EMOJI
+        .iter()
+        .find_map(|(_, e)| text.strip_prefix(e))
+        .map_or(text, |t| t.trim_start_matches(' '))
+}
+
 /// A commit message template.
 pub trait MessageTemplate: Send + Sync {
     /// Template name shown in the picker.
@@ -399,7 +423,7 @@ pub fn lint(message: &str, types: &[String]) -> Vec<Lint> {
             if !types.iter().any(|t| t == h.kind) {
                 out.push(Lint::UnknownType(h.kind.to_owned()));
             }
-            let d = h.description;
+            let d = without_emoji(h.description);
             if d.is_empty() {
                 out.push(Lint::NoDescription);
             } else {
@@ -790,6 +814,33 @@ body"
         for t in DEFAULT_TYPES {
             assert!(type_emoji(t).is_some(), "{t} has no emoji");
         }
+    }
+
+    #[test]
+    fn the_chips_set_the_emoji_of_the_type() {
+        assert_eq!(set_emoji("feat: ", true), "feat: ✨ ");
+        assert_eq!(set_emoji("feat(ui): add", true), "feat(ui): ✨ add");
+        // Another type's emoji is replaced, the type's own kept once.
+        assert_eq!(set_emoji("fix: ✨ add", true), "fix: 🐛 add");
+        assert_eq!(set_emoji("fix: 🐛 add", true), "fix: 🐛 add");
+        assert_eq!(set_emoji("deps: ✨ bump", true), "deps: bump");
+        assert_eq!(
+            set_emoji(
+                "feat: ✨ add
+
+body",
+                false
+            ),
+            "feat: add
+
+body"
+        );
+        assert_eq!(set_emoji("Add chips", true), "Add chips");
+        // The emoji is not the description, nor its first letter.
+        let types = vec!["feat".to_owned()];
+        assert_eq!(lint("feat: ✨ ", &types), vec![Lint::NoDescription]);
+        assert_eq!(lint("feat: ✨ Add it", &types), vec![Lint::Capitalized]);
+        assert!(lint("feat: ✨ add it", &types).is_empty());
     }
 
     #[test]
