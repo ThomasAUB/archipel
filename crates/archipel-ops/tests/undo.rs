@@ -441,6 +441,64 @@ fn discard_undo_restores_only_the_discarded_files() {
 }
 
 #[test]
+fn a_branch_tracking_another_name_is_pushed_to_its_own_name() {
+    let e = env();
+    let remote_dir = tempfile::tempdir().unwrap();
+    let remote = remote_dir.path().join("r.git");
+    git(
+        remote_dir.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            remote.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    e.repo
+        .git(&["remote", "add", "origin", remote.to_str().unwrap()])
+        .unwrap();
+    let none = CancelToken::new();
+    let push = |request: &PushRequest| {
+        e.actions
+            .push(&e.path, request, &NoProgress, &none, None)
+            .unwrap();
+    };
+    push(&PushRequest {
+        refspec: Some("main".into()),
+        set_upstream: true,
+        ..Default::default()
+    });
+    let base = e.head();
+    // A feature branch made from origin/main, tracking it.
+    e.repo
+        .git(&["switch", "-q", "-c", "feature", "--track", "origin/main"])
+        .unwrap();
+    let tip = e.commit("f.txt", "f");
+
+    push(&PushRequest::default());
+
+    let at = |name: &str| {
+        git(
+            remote_dir.path(),
+            &["--git-dir", remote.to_str().unwrap(), "rev-parse", name],
+        )
+        .unwrap()
+        .trim()
+        .to_owned()
+    };
+    assert_eq!(at("refs/heads/feature"), tip.to_hex());
+    assert_eq!(at("refs/heads/main"), base.to_hex(), "main must not move");
+    let upstream = e
+        .repo
+        .git(&["rev-parse", "--abbrev-ref", "feature@{upstream}"])
+        .unwrap();
+    assert_eq!(upstream.trim(), "origin/feature");
+}
+
+#[test]
 fn fast_forward_and_pull_undo_and_push_compensation() {
     let e = env();
     let remote_dir = tempfile::tempdir().unwrap();
