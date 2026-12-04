@@ -352,6 +352,12 @@ pub trait DiffReader: Send + Sync {
         side: DiffSide,
         path: Option<&str>,
     ) -> Result<Vec<FileDiff>, GitError>;
+    /// Lines added and removed in each staged file (`git diff --cached
+    /// --numstat`), without the diff itself. The default finds none.
+    fn staged_numstat(&self, repo: &RepoPath) -> Result<Vec<NumStat>, GitError> {
+        let _ = repo;
+        Ok(Vec::new())
+    }
 }
 
 /// Reads the stash list.

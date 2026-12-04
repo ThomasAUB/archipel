@@ -716,17 +716,43 @@ fn path_scope(path: &str, repo_name: &str, known: &[String]) -> Option<String> {
     Some(spelled(scope, known))
 }
 
+/// File stems that name a module's entry point rather than what it does:
+/// the folder names it instead.
+const ENTRY_STEMS: &[&str] = &["mod", "lib", "main", "index", "__init__", "init"];
+
+/// The scope the name of the file at `path` suggests: its stem
+/// (`message` for `src/message.rs`), or its folder's name for an entry
+/// point (`repo_view` for `src/repo_view/mod.rs`); `None` when there is
+/// none (`.gitignore`, a root `mod.rs`) or a root file has its own
+/// (`Cargo.lock`, see [`root_scope`]).
+fn file_scope(path: &str) -> Option<&str> {
+    let mut parts = path.rsplit('/').filter(|p| !p.is_empty()).peekable();
+    let file = parts.next()?;
+    if parts.peek().is_none() && root_scope(file).is_some() {
+        return None;
+    }
+    let stem = file.split('.').next().filter(|s| !s.is_empty())?;
+    if ENTRY_STEMS.contains(&stem.to_ascii_lowercase().as_str()) {
+        return parts
+            .next()
+            .filter(|d| !d.starts_with('.') && !is_container(d));
+    }
+    Some(stem)
+}
+
 /// Up to `limit` scopes to offer for a commit of the `changed` paths (the
 /// staged ones, else all the changes) of type `kind` in the repo
-/// `repo_name`: those of the changed files (most files first), then those
-/// of the `history` that went with these files (see
-/// [`ScopeHistory::affinity`]), the closest first. The history's other
-/// scopes are offered only when nothing else is, the most used first. A
-/// scope repeating the type (`docs(docs)`) is left out; scopes differing
-/// only in case are one.
+/// `repo_name`: those of the changed files (most files first), with the
+/// name of the `most_changed` file (the one with the most changed lines,
+/// see [`file_scope`]) second, then those of the `history` that went with
+/// these files (see [`ScopeHistory::affinity`]), the closest first. The
+/// history's other scopes are offered only when nothing else is, the most
+/// used first. A scope repeating the type (`docs(docs)`) is left out;
+/// scopes differing only in case are one.
 #[must_use]
 pub fn suggest_scopes(
     changed: &[String],
+    most_changed: Option<&str>,
     kind: &str,
     repo_name: &str,
     history: &ScopeHistory,
@@ -751,6 +777,12 @@ pub fn suggest_scopes(
     counts.sort_by_key(|a| std::cmp::Reverse(a.1)); // stable: first seen first on ties
     for (s, _) in &counts {
         push(&mut out, s);
+    }
+    if let Some(s) = most_changed.and_then(file_scope).map(|s| spelled(s, known))
+        && !s.eq_ignore_ascii_case(kind)
+        && !out.iter().any(|o| o.eq_ignore_ascii_case(&s))
+    {
+        out.insert(out.len().min(1), s);
     }
     let affinity = history.affinity(changed);
     let mut related: Vec<usize> = (0..known.len()).filter(|&i| affinity[i] > 0).collect();
@@ -1009,21 +1041,21 @@ body"
         ];
         // `app` went with none of these files: not offered.
         assert_eq!(
-            suggest_scopes(&staged, "feat", "archipel", &history, 6),
+            suggest_scopes(&staged, None, "feat", "archipel", &history, 6),
             vec!["graph", "docs", "ui", "ci"]
         );
         assert_eq!(
-            suggest_scopes(&staged, "feat", "archipel", &history, 2),
+            suggest_scopes(&staged, None, "feat", "archipel", &history, 2),
             vec!["graph", "docs"]
         );
         // A scope repeating the type is left out.
         assert_eq!(
-            suggest_scopes(&staged, "docs", "archipel", &history, 6),
+            suggest_scopes(&staged, None, "docs", "archipel", &history, 6),
             vec!["graph", "ui", "ci"]
         );
         // Nothing changed: the history, most used first.
         assert_eq!(
-            suggest_scopes(&[], "feat", "archipel", &history, 6),
+            suggest_scopes(&[], None, "feat", "archipel", &history, 6),
             vec!["ui", "app"]
         );
     }
@@ -1061,14 +1093,50 @@ body"
         // `chips` changed this very file, `graph` only its crate; `lint` and
         // `deps` neither.
         assert_eq!(
-            suggest_scopes(&staged, "feat", "x", &history, 6),
+            suggest_scopes(&staged, None, "feat", "x", &history, 6),
             vec!["ui", "chips", "graph"]
         );
         // A history scope is kept in its own case.
         let history = ScopeHistory::new(&[("fix(UI): a", Vec::<String>::new())]);
         assert_eq!(
-            suggest_scopes(&staged, "feat", "x", &history, 6),
+            suggest_scopes(&staged, None, "feat", "x", &history, 6),
             vec!["UI"]
+        );
+    }
+
+    #[test]
+    fn the_most_changed_file_names_a_scope() {
+        let history = ScopeHistory::default();
+        let staged = vec![
+            "crates/x-ui/src/conventional.rs".to_owned(),
+            "crates/x-ui/src/staging.rs".to_owned(),
+            "crates/x-app/src/message.rs".to_owned(),
+        ];
+        let scopes = |most: &str| suggest_scopes(&staged, Some(most), "feat", "x", &history, 6);
+        // Second, after the scope of the most files.
+        assert_eq!(
+            scopes("crates/x-app/src/message.rs"),
+            vec!["ui", "message", "app"]
+        );
+        assert_eq!(
+            scopes("crates/x-ui/src/staging.rs"),
+            vec!["ui", "staging", "app"]
+        );
+        // An entry point is named by its folder; a scope already offered
+        // is not repeated.
+        assert_eq!(
+            scopes("crates/x-ui/src/repo_view/mod.rs"),
+            vec!["ui", "repo_view", "app"]
+        );
+        assert_eq!(scopes("crates/x-ui/src/lib.rs"), vec!["ui", "app"]);
+        assert_eq!(scopes("crates/x-app/src/ui.rs"), vec!["ui", "app"]);
+        // Nor one repeating the type, nor a root file's own.
+        assert_eq!(scopes("src/feat.rs"), vec!["ui", "app"]);
+        assert_eq!(scopes("Cargo.lock"), vec!["ui", "app"]);
+        assert_eq!(scopes(".gitignore"), vec!["ui", "app"]);
+        assert_eq!(
+            suggest_scopes(&[], Some("src/message.rs"), "feat", "x", &history, 6),
+            vec!["message"]
         );
     }
 
@@ -1077,7 +1145,7 @@ body"
         let history = ScopeHistory::default();
         let scopes = |files: &[&str]| {
             let files: Vec<String> = files.iter().map(|&f| f.to_owned()).collect();
-            suggest_scopes(&files, "chore", "x", &history, 6)
+            suggest_scopes(&files, None, "chore", "x", &history, 6)
         };
         assert_eq!(scopes(&["Cargo.lock", "Cargo.toml"]), vec!["deps"]);
         assert_eq!(scopes(&["requirements-dev.txt"]), vec!["deps"]);

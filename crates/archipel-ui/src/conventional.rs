@@ -22,6 +22,7 @@ use archipel_app::message::{
     toggle_breaking, type_emoji,
 };
 use archipel_model::changes::FileChange;
+use archipel_model::diff::NumStat;
 use archipel_model::ports::ChurnReader;
 use archipel_model::project::ConventionalCommits;
 use archipel_model::{CancelToken, Oid, RepoPath};
@@ -73,6 +74,8 @@ pub struct Conventional {
     detected: bool,
     /// Scopes used in the recent commits and the files they went with.
     scopes: ScopeHistory,
+    /// The staged file with the most changed lines, read with the changes.
+    most_changed: Option<String>,
 }
 
 impl Conventional {
@@ -84,6 +87,12 @@ impl Conventional {
     /// Whether they show as the project says (the toggle's default).
     fn default_enabled(&self) -> bool {
         conventional_enabled(self.mode, self.detected)
+    }
+
+    /// Keeps the staged file with the most changed lines (see
+    /// [`most_changed`]).
+    pub fn set_most_changed(&mut self, path: Option<String>) {
+        self.most_changed = path;
     }
 
     fn learn(&mut self, commits: &[Commit]) {
@@ -187,6 +196,20 @@ fn recent_commits(history: &dyn ChurnReader, path: &RepoPath) -> Arc<Vec<Commit>
         commits.clear();
     }
     Arc::new(commits)
+}
+
+/// The file of `files` with the most lines added and removed, the first
+/// of them on a tie; `None` when none has a changed line (binary files
+/// count none).
+pub fn most_changed(files: Vec<NumStat>) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    for f in files {
+        let lines = u64::from(f.added.unwrap_or(0)) + u64::from(f.removed.unwrap_or(0));
+        if lines > 0 && best.as_ref().is_none_or(|(n, _)| lines > *n) {
+            best = Some((lines, f.path));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// Replaces the subject line of the commit message with `edit` of it
@@ -315,8 +338,19 @@ pub fn render_chips<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
                 }))
                 .into_any_element(),
         );
-        let mut offered =
-            suggest_scopes(&commit_paths, h.kind, &c.repo_name, &c.scopes, MAX_SCOPES);
+        // Read with the changes: only while some are staged.
+        let most_changed = c
+            .most_changed
+            .as_deref()
+            .filter(|p| any_staged && commit_paths.iter().any(|c| c == p));
+        let mut offered = suggest_scopes(
+            &commit_paths,
+            most_changed,
+            h.kind,
+            &c.repo_name,
+            &c.scopes,
+            MAX_SCOPES,
+        );
         let typed_scope = h.scope.map(str::trim).filter(|s| !s.is_empty());
         if let Some(s) = typed_scope {
             // The typed scope, in its own case, in place of the suggestion.
@@ -386,4 +420,32 @@ pub fn render_lint<V: Staging>(v: &mut V, cx: &mut Context<V>) -> Option<AnyElem
             .child(format!("⚠ {line}"))
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stat(path: &str, added: Option<u32>, removed: Option<u32>) -> NumStat {
+        NumStat {
+            path: path.to_owned(),
+            added,
+            removed,
+        }
+    }
+
+    #[test]
+    fn the_most_changed_file_counts_added_and_removed_lines() {
+        let files = vec![
+            stat("a.rs", Some(3), Some(1)),
+            stat("logo.png", None, None),
+            stat("b.rs", Some(1), Some(3)),
+            stat("c.rs", Some(0), Some(5)),
+        ];
+        assert_eq!(most_changed(files).as_deref(), Some("c.rs"));
+        // The first on a tie; none without a changed line.
+        let tie = vec![stat("a.rs", Some(2), None), stat("b.rs", Some(2), None)];
+        assert_eq!(most_changed(tie).as_deref(), Some("a.rs"));
+        assert_eq!(most_changed(vec![stat("logo.png", None, None)]), None);
+    }
 }
