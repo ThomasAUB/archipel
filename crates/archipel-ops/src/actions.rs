@@ -932,6 +932,8 @@ impl RepoActions {
         cancel: &CancelToken,
         batch: Option<BatchId>,
     ) -> Result<(), OpError> {
+        let renamed = self.same_name_push(repo, request)?;
+        let request = renamed.as_ref().unwrap_or(request);
         let (remote, branch) = self.push_target(repo, request)?;
         let rec = Recording::new(OperationKind::Push, format!("Push {branch} to {remote}"))
             .with_refs([format!("refs/remotes/{remote}/{branch}")])
@@ -939,6 +941,38 @@ impl RepoActions {
         self.journal.record(repo, rec, || {
             self.git.remote.push(repo, request, progress, cancel)
         })
+    }
+
+    /// A plain push (no remote, no refspec) of a branch whose upstream has
+    /// another name, typically a branch made from `origin/develop` that
+    /// tracks it: Git refuses it (`push.default=simple`), and pushing to
+    /// the upstream would put the branch's commits on `develop`. It goes to
+    /// the branch of the same name on the upstream's remote instead, which
+    /// becomes the upstream. `None` for any other push.
+    fn same_name_push(
+        &self,
+        repo: &RepoPath,
+        request: &PushRequest,
+    ) -> Result<Option<PushRequest>, OpError> {
+        if request.remote.is_some() || request.refspec.is_some() {
+            return Ok(None);
+        }
+        let summary = self.git.status.summary(repo)?;
+        let (Some(current), Some(upstream)) = (summary.head.branch(), &summary.upstream) else {
+            return Ok(None);
+        };
+        let remotes = self.git.remotes.remotes(repo)?;
+        let names: Vec<&str> = remotes.iter().map(|r| r.name.as_str()).collect();
+        let (remote, branch) = split_remote_ref(&upstream.name, &names);
+        if branch == current || !names.contains(&remote) {
+            return Ok(None);
+        }
+        Ok(Some(PushRequest {
+            remote: Some(remote.to_owned()),
+            refspec: Some(current.to_owned()),
+            set_upstream: true,
+            ..request.clone()
+        }))
     }
 
     /// Where a push goes: the remote and the remote branch, whose tracking
