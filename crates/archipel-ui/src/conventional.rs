@@ -18,7 +18,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use archipel_app::Command;
 use archipel_app::message::{
     self, Lint, ScopeHistory, clear_type, conventional_enabled, conventional_types,
-    follows_convention, parse_header, set_scope, set_type, suggest_scopes, toggle_breaking,
+    follows_convention, parse_header, set_emoji, set_scope, set_type, suggest_scopes,
+    toggle_breaking, type_emoji,
 };
 use archipel_model::changes::FileChange;
 use archipel_model::ports::ChurnReader;
@@ -58,6 +59,9 @@ pub struct Conventional {
     mode: ConventionalCommits,
     /// The project's types.
     types: Vec<String>,
+    /// The project's `conventional_emoji`: the chips show the emoji of
+    /// their type and put it in the message.
+    emoji: bool,
     /// The user's choice to show or hide the helper in this repo (`None`:
     /// as the project says).
     overridden: Option<bool>,
@@ -109,6 +113,10 @@ pub fn refresh<V: Staging>(v: &mut V, cx: &mut Context<V>) {
         c.mode = settings.conventional_commits;
         c.types = types;
         c.reading = None; // the detection depends on the types
+        cx.notify();
+    }
+    if c.emoji != settings.conventional_emoji {
+        c.emoji = settings.conventional_emoji;
         cx.notify();
     }
     c.repo_name = repo_name;
@@ -181,18 +189,19 @@ fn recent_commits(history: &dyn ChurnReader, path: &RepoPath) -> Arc<Vec<Commit>
     Arc::new(commits)
 }
 
-/// Replaces the commit message with `edit` of it (undoable), the caret
-/// at the end of the subject line, so the description can be typed next.
+/// Replaces the subject line of the commit message with `edit` of it
+/// (undoable), the caret at its end, so the description can be typed next.
 fn edit_message<V: Staging>(
     v: &mut V,
     window: &mut Window,
     cx: &mut Context<V>,
     edit: impl FnOnce(&str) -> String,
 ) {
-    let message = v.panel().message().clone();
-    let text = edit(&message.read(cx).value());
-    let column = text.lines().next().unwrap_or_default().chars().count();
-    message.update(cx, |m, cx| {
+    let subject = v.panel().subject().clone();
+    let edited = edit(&subject.read(cx).value());
+    let text = edited.lines().next().unwrap_or_default().to_owned();
+    let column = text.chars().count();
+    subject.update(cx, |m, cx| {
         m.replace_all(text, window, cx);
         #[allow(clippy::cast_possible_truncation)] // a subject line
         m.set_cursor_position(Position::new(0, column as u32), window, cx);
@@ -243,6 +252,35 @@ fn toggle_chip<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
         .into_any_element()
 }
 
+/// The chip of type `kind` (`active`: the subject's), labelled with the
+/// type's emoji when `emoji`: a click sets the type (and its emoji), or
+/// removes it from the active one.
+fn type_chip<V: Staging>(kind: &str, active: bool, emoji: bool, cx: &mut Context<V>) -> AnyElement {
+    let label = match type_emoji(kind).filter(|_| emoji) {
+        Some(e) => format!("{e} {kind}"),
+        None => kind.to_owned(),
+    };
+    let ty = kind.to_owned();
+    chip(
+        SharedString::from(format!("cc-type-{kind}")),
+        label,
+        active,
+        cx,
+    )
+    .on_click(cx.listener(move |v: &mut V, _, window, cx| {
+        edit_message(v, window, cx, |m| {
+            if active {
+                clear_type(&set_emoji(m, false))
+            } else if emoji {
+                set_emoji(&set_type(m, &ty), true)
+            } else {
+                set_type(m, &ty)
+            }
+        });
+    }))
+    .into_any_element()
+}
+
 /// The chip row above the commit message: the types, `!` and the scopes
 /// suggested once a type is set, the toggle at the end. Only the toggle
 /// while the helper is hidden.
@@ -251,7 +289,7 @@ pub fn render_chips<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
     if !v.panel().conventional.enabled() {
         return div().flex().justify_end().child(mode).into_any_element();
     }
-    let text = v.panel().message().read(cx).value().to_string();
+    let text = v.panel().subject().read(cx).value().to_string();
     // The staged files, else every change: the scopes of the commit to be.
     let changes = v.changes();
     let any_staged = changes.iter().any(FileChange::is_staged);
@@ -266,27 +304,7 @@ pub fn render_chips<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
     let mut types: Vec<AnyElement> = c
         .types
         .iter()
-        .map(|t| {
-            let active = kind == Some(t.as_str());
-            let ty = t.clone();
-            chip(
-                SharedString::from(format!("cc-type-{t}")),
-                t.clone(),
-                active,
-                cx,
-            )
-            .on_click(cx.listener(move |v: &mut V, _, window, cx| {
-                let ty = ty.clone();
-                edit_message(v, window, cx, |m| {
-                    if active {
-                        clear_type(m)
-                    } else {
-                        set_type(m, &ty)
-                    }
-                });
-            }))
-            .into_any_element()
-        })
+        .map(|t| type_chip(t, kind == Some(t.as_str()), c.emoji, cx))
         .collect();
     let mut scopes = Vec::new();
     if let Some(h) = header {
@@ -351,7 +369,7 @@ pub fn render_lint<V: Staging>(v: &mut V, cx: &mut Context<V>) -> Option<AnyElem
     if !v.panel().conventional.enabled() {
         return None;
     }
-    let text = v.panel().message().read(cx).value().to_string();
+    let text = v.panel().message(cx);
     let warnings = message::lint(&text, &v.panel().conventional.types);
     if warnings.is_empty() {
         return None;

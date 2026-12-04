@@ -360,12 +360,15 @@ fn serve_other_launches(cx: &mut App, listener: instance::Listener) {
 ///
 /// The shortcuts a shell needs (Ctrl + a letter…, [`keys::goes_to_terminal`])
 /// are left to the focused integrated terminal: bound to nothing in its
-/// context, after the keymap, so they outrank it there.
+/// context, after the keymap, so they outrank it there. Those on a text
+/// field's editing keys ([`keys::text_edit`]) are left to the focused
+/// field the same way.
 fn bind_keys(cx: &mut App, app: &archipel_app::App) -> Vec<String> {
     let extensions = app.extensions();
     let mut warnings = Vec::new();
     let mut bindings = Vec::new();
     let mut to_terminal = Vec::new();
+    let mut to_input = Vec::new();
     for (stroke, id) in extensions.keymap.iter() {
         if extensions.actions.get(id).is_none() {
             warnings.push(format!(
@@ -378,6 +381,9 @@ fn bind_keys(cx: &mut App, app: &archipel_app::App) -> Vec<String> {
         match KeyBinding::load(&gpui, action, None, false, None, cx) {
             Ok(b) => {
                 bindings.push(b);
+                if let Some(edit) = keys::text_edit(&gpui) {
+                    to_input.push((gpui.clone(), edit));
+                }
                 if keys::goes_to_terminal(&gpui) {
                     to_terminal.push(gpui);
                 }
@@ -394,6 +400,10 @@ fn bind_keys(cx: &mut App, app: &archipel_app::App) -> Vec<String> {
             bindings.push(b);
         }
     }
+    // Likewise a text field keeps its editing keys (Ctrl+Z undoes the
+    // typing, not the last operation): bound to its own actions in its
+    // context, after the keymap.
+    bindings.extend(keys::text_field_bindings(&to_input, cx));
     cx.bind_keys(bindings);
     warnings
 }

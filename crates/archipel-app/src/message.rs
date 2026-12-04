@@ -82,6 +82,76 @@ pub fn with_ticket(message: &str, ticket: Option<&str>) -> String {
     }
 }
 
+/// The emoji of each Conventional Commits type, after
+/// <https://gist.github.com/parmentf/359667bf23e08a1bd8241fbf47ecdef0>
+/// (`revert`, missing there, takes gitmoji's).
+pub const TYPE_EMOJI: &[(&str, &str)] = &[
+    ("feat", "✨"),
+    ("fix", "🐛"),
+    ("docs", "📚"),
+    ("style", "💎"),
+    ("refactor", "🔨"),
+    ("perf", "🚀"),
+    ("test", "🚨"),
+    ("build", "📦"),
+    ("ci", "👷"),
+    ("chore", "🔧"),
+    ("revert", "⏪"),
+];
+
+/// The emoji of the Conventional Commits type `kind` (`None` for a type
+/// without one, like a project's own `deps`).
+#[must_use]
+pub fn type_emoji(kind: &str) -> Option<&'static str> {
+    TYPE_EMOJI
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(kind))
+        .map(|&(_, e)| e)
+}
+
+/// Adds the emoji of the type after `message`'s Conventional Commits
+/// header (`feat(ui): ✨ add chips`), so the header still parses. Left as
+/// is: a message without header or description, a type without emoji, and
+/// a description already starting with an emoji of [`TYPE_EMOJI`].
+#[must_use]
+pub fn with_emoji(message: &str) -> String {
+    let Some(h) = parse_header(message) else {
+        return message.to_owned();
+    };
+    let Some(emoji) = type_emoji(h.kind) else {
+        return message.to_owned();
+    };
+    let has_one = TYPE_EMOJI.iter().any(|(_, e)| h.description.starts_with(e));
+    if h.description.is_empty() || has_one {
+        return message.to_owned();
+    }
+    format!("{}{emoji} {}", h.prefix(), &message[h.prefix_len..])
+}
+
+/// Adds (`on`) or removes the emoji of the type after `message`'s
+/// Conventional Commits header, replacing one of another type: what the
+/// type chips do as they set the type. A message without header is
+/// returned as is; one whose type has no emoji only loses its emoji.
+#[must_use]
+pub fn set_emoji(message: &str, on: bool) -> String {
+    let Some(h) = parse_header(message) else {
+        return message.to_owned();
+    };
+    let rest = without_emoji(&message[h.prefix_len..]);
+    match type_emoji(h.kind).filter(|_| on) {
+        Some(emoji) => format!("{}{emoji} {rest}", h.prefix()),
+        None => format!("{}{rest}", h.prefix()),
+    }
+}
+
+/// `text` without a leading emoji of [`TYPE_EMOJI`] and the spaces after.
+fn without_emoji(text: &str) -> &str {
+    TYPE_EMOJI
+        .iter()
+        .find_map(|(_, e)| text.strip_prefix(e))
+        .map_or(text, |t| t.trim_start_matches(' '))
+}
+
 /// A commit message template.
 pub trait MessageTemplate: Send + Sync {
     /// Template name shown in the picker.
@@ -353,7 +423,7 @@ pub fn lint(message: &str, types: &[String]) -> Vec<Lint> {
             if !types.iter().any(|t| t == h.kind) {
                 out.push(Lint::UnknownType(h.kind.to_owned()));
             }
-            let d = h.description;
+            let d = without_emoji(h.description);
             if d.is_empty() {
                 out.push(Lint::NoDescription);
             } else {
@@ -715,6 +785,62 @@ mod tests {
             FixedTicket("OPS-1".into()).ticket(None).as_deref(),
             Some("OPS-1")
         );
+    }
+
+    #[test]
+    fn the_emoji_goes_after_the_header() {
+        assert_eq!(with_emoji("feat(ui): add chips"), "feat(ui): ✨ add chips");
+        assert_eq!(
+            with_emoji(
+                "fix!: crash
+
+body"
+            ),
+            "fix!: 🐛 crash
+
+body"
+        );
+        assert_eq!(with_emoji("ci:spaces"), "ci: 👷 spaces");
+        // Already there, or nothing to add it to.
+        assert_eq!(with_emoji("feat: ✨ add"), "feat: ✨ add");
+        assert_eq!(with_emoji("fix: ✨ odd but kept"), "fix: ✨ odd but kept");
+        assert_eq!(with_emoji("feat: "), "feat: ");
+        assert_eq!(with_emoji("deps: bump"), "deps: bump");
+        assert_eq!(with_emoji("Add chips"), "Add chips");
+        // A ticket stays after the emoji; the header still parses.
+        let m = with_emoji(&with_ticket("feat: add", Some("JIRA-1")));
+        assert_eq!(m, "feat: ✨ JIRA-1 add");
+        assert_eq!(parse_header(&m).map(|h| h.kind), Some("feat"));
+        for t in DEFAULT_TYPES {
+            assert!(type_emoji(t).is_some(), "{t} has no emoji");
+        }
+    }
+
+    #[test]
+    fn the_chips_set_the_emoji_of_the_type() {
+        assert_eq!(set_emoji("feat: ", true), "feat: ✨ ");
+        assert_eq!(set_emoji("feat(ui): add", true), "feat(ui): ✨ add");
+        // Another type's emoji is replaced, the type's own kept once.
+        assert_eq!(set_emoji("fix: ✨ add", true), "fix: 🐛 add");
+        assert_eq!(set_emoji("fix: 🐛 add", true), "fix: 🐛 add");
+        assert_eq!(set_emoji("deps: ✨ bump", true), "deps: bump");
+        assert_eq!(
+            set_emoji(
+                "feat: ✨ add
+
+body",
+                false
+            ),
+            "feat: add
+
+body"
+        );
+        assert_eq!(set_emoji("Add chips", true), "Add chips");
+        // The emoji is not the description, nor its first letter.
+        let types = vec!["feat".to_owned()];
+        assert_eq!(lint("feat: ✨ ", &types), vec![Lint::NoDescription]);
+        assert_eq!(lint("feat: ✨ Add it", &types), vec![Lint::Capitalized]);
+        assert!(lint("feat: ✨ add it", &types).is_empty());
     }
 
     #[test]

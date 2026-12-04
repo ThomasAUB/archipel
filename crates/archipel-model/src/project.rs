@@ -80,6 +80,9 @@ pub struct ProjectSettings {
     pub conventional_commits: ConventionalCommits,
     /// The Conventional Commits types offered (empty: the default list).
     pub conventional_types: Vec<String>,
+    /// Add the emoji of the Conventional Commits type after the header
+    /// when committing (`feat: ✨ …`), spec §5.
+    pub conventional_emoji: bool,
     /// The tag of a release, `{version}` standing for the version
     /// (`v{version}`); detected from the repo's past tags when `None`.
     pub release_tag_format: Option<String>,

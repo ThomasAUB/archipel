@@ -8,7 +8,11 @@
 //! action, rebindable) or [`fixed_label`] (a key a view handles itself), so
 //! it matches the key that works, on every OS.
 
+use std::rc::Rc;
+
 use archipel_app::keymap::{Keymap, Keystroke};
+use gpui_kit::component::input as i;
+use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate};
 
 /// The GPUI form of `stroke` on this OS.
 pub fn gpui_keystroke(stroke: &Keystroke) -> String {
@@ -133,6 +137,56 @@ pub fn goes_to_terminal(gpui_stroke: &str) -> bool {
     alt || !shift
 }
 
+/// An editing key of the text fields that an app shortcut may also be on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEdit {
+    Undo,
+    Redo,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// The text field's own use of a shortcut (in its GPUI form,
+/// [`gpui_keystroke`]), which it keeps over the app's while it has the
+/// keyboard: Ctrl+Z undoes the typing there, not the last operation.
+pub fn text_edit(gpui_stroke: &str) -> Option<TextEdit> {
+    let key = gpui_stroke
+        .strip_prefix("ctrl-")
+        .or_else(|| gpui_stroke.strip_prefix("cmd-"))?;
+    Some(match key {
+        "z" => TextEdit::Undo,
+        "shift-z" | "y" => TextEdit::Redo,
+        "a" => TextEdit::SelectAll,
+        "c" => TextEdit::Copy,
+        "x" => TextEdit::Cut,
+        "v" => TextEdit::Paste,
+        _ => return None,
+    })
+}
+
+/// Bindings giving the focused text field back its editing keys `edits`
+/// (GPUI keystrokes, [`text_edit`]): in its context, they outrank the
+/// app's context-free bindings of the same keys when bound after them.
+pub fn text_field_bindings(edits: &[(String, TextEdit)], cx: &App) -> Vec<KeyBinding> {
+    let input = KeyBindingContextPredicate::parse("Input").ok().map(Rc::new);
+    edits
+        .iter()
+        .filter_map(|(stroke, edit)| {
+            let action: Box<dyn Action> = match edit {
+                TextEdit::Undo => Box::new(i::Undo),
+                TextEdit::Redo => Box::new(i::Redo),
+                TextEdit::SelectAll => Box::new(i::SelectAll),
+                TextEdit::Copy => Box::new(i::Copy),
+                TextEdit::Cut => Box::new(i::Cut),
+                TextEdit::Paste => Box::new(i::Paste),
+            };
+            KeyBinding::load(stroke, action, input.clone(), false, None, cx).ok()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +216,81 @@ mod tests {
             "shift-f5",
         ] {
             assert!(!goes_to_terminal(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn text_fields_keep_their_editing_keys() {
+        assert_eq!(text_edit("ctrl-z"), Some(TextEdit::Undo));
+        assert_eq!(text_edit("cmd-z"), Some(TextEdit::Undo));
+        assert_eq!(text_edit("ctrl-shift-z"), Some(TextEdit::Redo));
+        assert_eq!(text_edit("ctrl-y"), Some(TextEdit::Redo));
+        assert_eq!(text_edit("ctrl-v"), Some(TextEdit::Paste));
+        assert_eq!(text_edit("ctrl-shift-p"), None);
+        assert_eq!(text_edit("ctrl-alt-z"), None);
+        assert_eq!(text_edit("z"), None);
+    }
+
+    /// A text field under an app shortcut on Ctrl+Z, as in the app.
+    mod field {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui_kit::component::input::{Input, InputState};
+        use gpui_kit::{
+            AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
+            ParentElement as _, Render, Styled as _, TestAppContext, Window, div,
+        };
+
+        use super::super::{TextEdit, text_field_bindings};
+        use crate::workspace::RunAction;
+
+        struct Field {
+            input: Entity<InputState>,
+            /// How many times the app shortcut ran.
+            shortcut: Rc<Cell<usize>>,
+        }
+
+        impl Render for Field {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let shortcut = self.shortcut.clone();
+                div()
+                    .size_full()
+                    .on_action(move |_: &RunAction, _, _| shortcut.set(shortcut.get() + 1))
+                    .child(Input::new(&self.input))
+            }
+        }
+
+        #[gpui_kit::test]
+        fn ctrl_z_undoes_the_typing_not_the_last_operation(cx: &mut TestAppContext) {
+            cx.update(gpui_kit::init);
+            cx.update(|cx| {
+                let mut bindings = vec![KeyBinding::new(
+                    "ctrl-z",
+                    RunAction("history.undo".into()),
+                    None,
+                )];
+                bindings.extend(text_field_bindings(
+                    &[("ctrl-z".to_owned(), TextEdit::Undo)],
+                    cx,
+                ));
+                cx.bind_keys(bindings);
+            });
+            let shortcut = Rc::new(Cell::new(0));
+            let (view, cx) = cx.add_window_view({
+                let shortcut = shortcut.clone();
+                move |window, cx| Field {
+                    input: cx.new(|cx| InputState::new(window, cx)),
+                    shortcut,
+                }
+            });
+            let input = cx.update(|_, cx| view.read(cx).input.clone());
+            cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+            cx.simulate_input("fix");
+            cx.update(|_, cx| assert_eq!(input.read(cx).value(), "fix"));
+            cx.simulate_keystrokes("ctrl-z");
+            cx.update(|_, cx| assert_eq!(input.read(cx).value(), ""));
+            assert_eq!(shortcut.get(), 0);
         }
     }
 

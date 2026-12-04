@@ -148,6 +148,9 @@ pub enum Command {
     /// space separated; `None` or blank: the default list), saved in the
     /// project definition.
     SetConventionalTypes(Option<String>),
+    /// Add or stop adding the emoji of the Conventional Commits type to
+    /// commit messages, saved in the project definition (spec §5).
+    ToggleConventionalEmoji,
     /// Show (`Some(true)`) or hide the Conventional Commits helper in this
     /// repo's commit box whatever the project says, a personal choice kept
     /// in the UI state; `None`: as the project says.
@@ -566,6 +569,12 @@ impl ActionRegistry {
             "Set the Conventional Commits types…",
             with_project,
         ));
+        r.register(Arc::new(SimpleAction::new(
+            "project.conventional_emoji",
+            "Add / don't add Conventional Commits emoji to commits",
+            with_project,
+            |_| Some(Command::ToggleConventionalEmoji),
+        )));
         r.register(Arc::new(SimpleAction::new(
             "repos.toggle_hidden",
             "Hide / unhide selected repos",
