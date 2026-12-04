@@ -59,6 +59,7 @@ fn sample(root: &Path) -> ProjectDef {
             icon: Some("🚀".to_owned()),
             conventional_commits: ConventionalCommits::On,
             conventional_types: vec!["feat".to_owned(), "deps".to_owned()],
+            conventional_emoji: true,
             release_tag_format: Some("app-{version}".to_owned()),
             release_notes_template: Some("{notes}\n\nThanks!".to_owned()),
             release_draft: true,
