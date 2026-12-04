@@ -181,18 +181,19 @@ fn recent_commits(history: &dyn ChurnReader, path: &RepoPath) -> Arc<Vec<Commit>
     Arc::new(commits)
 }
 
-/// Replaces the commit message with `edit` of it (undoable), the caret
-/// at the end of the subject line, so the description can be typed next.
+/// Replaces the subject line of the commit message with `edit` of it
+/// (undoable), the caret at its end, so the description can be typed next.
 fn edit_message<V: Staging>(
     v: &mut V,
     window: &mut Window,
     cx: &mut Context<V>,
     edit: impl FnOnce(&str) -> String,
 ) {
-    let message = v.panel().message().clone();
-    let text = edit(&message.read(cx).value());
-    let column = text.lines().next().unwrap_or_default().chars().count();
-    message.update(cx, |m, cx| {
+    let subject = v.panel().subject().clone();
+    let edited = edit(&subject.read(cx).value());
+    let text = edited.lines().next().unwrap_or_default().to_owned();
+    let column = text.chars().count();
+    subject.update(cx, |m, cx| {
         m.replace_all(text, window, cx);
         #[allow(clippy::cast_possible_truncation)] // a subject line
         m.set_cursor_position(Position::new(0, column as u32), window, cx);
@@ -251,7 +252,7 @@ pub fn render_chips<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
     if !v.panel().conventional.enabled() {
         return div().flex().justify_end().child(mode).into_any_element();
     }
-    let text = v.panel().message().read(cx).value().to_string();
+    let text = v.panel().subject().read(cx).value().to_string();
     // The staged files, else every change: the scopes of the commit to be.
     let changes = v.changes();
     let any_staged = changes.iter().any(FileChange::is_staged);
@@ -351,7 +352,7 @@ pub fn render_lint<V: Staging>(v: &mut V, cx: &mut Context<V>) -> Option<AnyElem
     if !v.panel().conventional.enabled() {
         return None;
     }
-    let text = v.panel().message().read(cx).value().to_string();
+    let text = v.panel().message(cx);
     let warnings = message::lint(&text, &v.panel().conventional.types);
     if warnings.is_empty() {
         return None;
