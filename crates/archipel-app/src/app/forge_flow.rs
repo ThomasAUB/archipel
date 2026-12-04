@@ -517,7 +517,7 @@ impl App {
             ));
         }
         let forge = self.services.forge.clone();
-        let spec = OpSpec::new(None, OpClass::Network, format!("Sign in to {host}"));
+        let spec = super::forge_op(None, format!("Sign in to {host}"));
         let account = self
             .scheduler
             .submit(spec, move |_| {
@@ -676,7 +676,7 @@ impl App {
         let forge = self.services.forge.clone();
         let links = self.ext.forges.clone();
         let me = self.me.clone();
-        let spec = OpSpec::new(Some(repo), OpClass::Network, format!("Forge status {name}"));
+        let spec = super::forge_op(Some(repo), format!("Forge status {name}"));
         let _handle = self.scheduler.submit(spec, move |_| {
             let mut read = read_forge(&git, &forge, &links, &target, &backoff);
             let error = read.error.take();
@@ -1034,9 +1034,8 @@ impl App {
         for (id, repo, pr) in created {
             let forge = self.services.forge.clone();
             let (repo, number, body) = (repo.clone(), pr.number, body.clone());
-            let spec = OpSpec::new(
+            let spec = super::forge_op(
                 Some(*id),
-                OpClass::Network,
                 format!("Link pull request {} #{number}", repo.path),
             );
             handles.push((
@@ -1100,11 +1099,7 @@ impl App {
             let forge = self.services.forge.clone();
             let links = self.ext.forges.clone();
             let (path, preferred) = (row.path.clone(), upstream_remote(&row));
-            let spec = OpSpec::new(
-                Some(row.id),
-                OpClass::Network,
-                format!("{what} of {}", row.name),
-            );
+            let spec = super::forge_op(Some(row.id), format!("{what} of {}", row.name));
             let handle = self.scheduler.submit(spec, move |_| {
                 let remotes = git.remotes.remotes(&path)?;
                 let accounts = forge.accounts.accounts()?;
@@ -1162,9 +1157,8 @@ impl App {
         };
         let forge = self.services.forge.clone();
         let (target, number) = (forge_repo.clone(), pr.number);
-        let spec = OpSpec::new(
+        let spec = super::forge_op(
             Some(repo),
-            OpClass::Network,
             format!("Merge pull request {} #{number}", forge_repo.path),
         );
         let report = self
@@ -1197,9 +1191,8 @@ impl App {
     ) -> Result<Vec<String>, AppError> {
         let forge = self.services.forge.clone();
         let target = forge_repo.clone();
-        let spec = OpSpec::new(
+        let spec = super::forge_op(
             Some(repo),
-            OpClass::Network,
             format!("Read the assignable users of {}", forge_repo.path),
         );
         Ok(self
@@ -1224,9 +1217,8 @@ impl App {
     ) -> Result<Vec<String>, AppError> {
         let forge = self.services.forge.clone();
         let target = forge_repo.clone();
-        let spec = OpSpec::new(
+        let spec = super::forge_op(
             Some(repo),
-            OpClass::Network,
             format!("Assign pull request {} #{number}", forge_repo.path),
         );
         Ok(self
@@ -1271,11 +1263,7 @@ impl App {
         let forge = self.services.forge.clone();
         let links = self.ext.forges.clone();
         let (path, preferred, job) = (row.path.clone(), upstream_remote(&row), job.clone());
-        let spec = OpSpec::new(
-            Some(repo),
-            OpClass::Network,
-            format!("CI log of {} ({})", row.name, job.name),
-        );
+        let spec = super::forge_op(Some(repo), format!("CI log of {} ({})", row.name, job.name));
         let log = self
             .scheduler
             .submit(spec, move |_| {
@@ -1315,11 +1303,7 @@ impl App {
             let forge = self.services.forge.clone();
             let links = self.ext.forges.clone();
             let (path, preferred) = (row.path.clone(), upstream_remote(&row));
-            let spec = OpSpec::new(
-                Some(row.id),
-                OpClass::Network,
-                format!("Rerun failed CI of {}", row.name),
-            );
+            let spec = super::forge_op(Some(row.id), format!("Rerun failed CI of {}", row.name));
             let handle = self.scheduler.submit(spec, move |_| {
                 let target = forge_repo(&git, &forge, &links, &path, preferred.as_deref())?;
                 Ok(forge.ci_writer.rerun_failed_ci(&target, &run)?)
@@ -1365,11 +1349,7 @@ impl App {
     ) -> Result<Vec<Namespace>, AppError> {
         let forge = self.services.forge.clone();
         let account = account.clone();
-        let spec = OpSpec::new(
-            None,
-            OpClass::Network,
-            format!("List namespaces on {}", account.host),
-        );
+        let spec = super::forge_op(None, format!("List namespaces on {}", account.host));
         Ok(self
             .scheduler
             .submit(spec, move |_| Ok(forge.directory.namespaces(&account)?))
@@ -1385,11 +1365,7 @@ impl App {
     ) -> Result<Vec<RemoteRepo>, AppError> {
         let forge = self.services.forge.clone();
         let (account, namespace) = (account.clone(), namespace.clone());
-        let spec = OpSpec::new(
-            None,
-            OpClass::Network,
-            format!("List repositories of {}", namespace.path),
-        );
+        let spec = super::forge_op(None, format!("List repositories of {}", namespace.path));
         Ok(self
             .scheduler
             .submit(spec, move |_| {

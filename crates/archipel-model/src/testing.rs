@@ -178,6 +178,7 @@ pub struct FakeGit {
     repos: Mutex<HashMap<RepoPath, FakeRepo>>,
     failures: Mutex<HashMap<(RepoPath, &'static str), GitError>>,
     calls: Mutex<Vec<FakeCall>>,
+    reads: Mutex<HashMap<&'static str, usize>>,
     next_oid: AtomicU64,
 }
 
@@ -211,6 +212,12 @@ impl FakeGit {
         lock(&self.failures).clear();
     }
 
+    /// How many reads of kind `op` (`changes`, `summary`…) were served.
+    #[must_use]
+    pub fn reads_of(&self, op: &str) -> usize {
+        lock(&self.reads).get(op).copied().unwrap_or(0)
+    }
+
     /// Every recorded write call, in order.
     #[must_use]
     pub fn calls(&self) -> Vec<FakeCall> {
@@ -240,6 +247,7 @@ impl FakeGit {
         op: &'static str,
         f: impl FnOnce(&FakeRepo) -> R,
     ) -> Result<R, GitError> {
+        *lock(&self.reads).entry(op).or_default() += 1;
         if let Some(err) = lock(&self.failures).get(&(repo.clone(), op)) {
             return Err(err.clone());
         }
