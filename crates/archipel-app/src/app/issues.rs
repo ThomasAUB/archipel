@@ -9,7 +9,6 @@
 
 use archipel_model::RepoId;
 use archipel_model::forge::{CloseReason, ForgeRepo, Issue, IssueChoices, IssueDraft, IssueRef};
-use archipel_ops::{OpClass, OpSpec};
 
 use super::{App, AppError, lock};
 
@@ -109,9 +108,8 @@ impl App {
         }
         let forge = self.services.forge.clone();
         let target = forge_repo.clone();
-        let spec = OpSpec::new(
+        let spec = super::forge_op(
             Some(repo),
-            OpClass::Network,
             format!("Create an issue on {}", forge_repo.path),
         );
         Ok(self
@@ -137,9 +135,8 @@ impl App {
         let comment = comment.filter(|c| !c.trim().is_empty());
         let forge = self.services.forge.clone();
         let (target, number) = (forge_repo.clone(), issue.number);
-        let spec = OpSpec::new(
+        let spec = super::forge_op(
             Some(repo),
-            OpClass::Network,
             format!("Close issue {} #{number}", forge_repo.path),
         );
         self.scheduler
@@ -174,9 +171,8 @@ impl App {
     ) -> Result<(), AppError> {
         let forge = self.services.forge.clone();
         let target = forge_repo.clone();
-        let spec = OpSpec::new(
+        let spec = super::forge_op(
             Some(repo),
-            OpClass::Network,
             format!("Reopen issue {} #{number}", forge_repo.path),
         );
         self.scheduler

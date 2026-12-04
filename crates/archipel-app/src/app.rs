@@ -258,6 +258,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A network operation only calling a forge's API, which changes nothing
+/// in the repository ([`OpSpec::forge_only`]).
+fn forge_op(repo: Option<RepoId>, label: impl Into<String>) -> OpSpec {
+    OpSpec::new(repo, OpClass::Network, label).forge_only()
+}
+
 /// Removes `item` from `list` when there, else appends it.
 fn toggle<T: PartialEq>(list: &mut Vec<T>, item: T) {
     if let Some(i) = list.iter().position(|x| *x == item) {

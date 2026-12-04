@@ -976,9 +976,8 @@ impl App {
     ) -> OpHandle<ReleaseRef> {
         let forge = self.services.forge.clone();
         let (forge_repo, draft) = (forge_repo.clone(), draft.clone());
-        let spec = OpSpec::new(
+        let spec = super::forge_op(
             Some(repo),
-            OpClass::Network,
             format!("Create the release {} on {}", draft.tag, forge_repo.path),
         );
         self.scheduler.submit(spec, move |_| {

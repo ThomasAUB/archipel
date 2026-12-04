@@ -1168,6 +1168,24 @@ fn ci_of_another_commit_than_the_upstream_is_outdated_until_the_forge_catches_up
 }
 
 #[test]
+fn a_forge_read_looks_for_no_conflict() {
+    let e = env();
+    sign_in(&e);
+    let r0 = e.repos[0].clone();
+    wait_until("pull request shown", || {
+        matches!(forge_of_path(&e, &r0), ForgeStatus::Open(_))
+    });
+    // A Network operation, but one that changes nothing in the repo: no
+    // worktree scan for conflicts follows it.
+    let scans = e.git.reads_of("changes");
+    let reads = e.forge.reads();
+    e.app.dispatch(Command::RefreshForge).unwrap();
+    wait_until("forge read again", || e.forge.reads() > reads);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(e.git.reads_of("changes"), scans);
+}
+
+#[test]
 fn refresh_fetches_and_reads_the_forge_again() {
     let e = env();
     sign_in(&e);

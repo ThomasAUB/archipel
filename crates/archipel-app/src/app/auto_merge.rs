@@ -20,7 +20,6 @@ use archipel_model::forge::{
     PullRequestStatus,
 };
 use archipel_model::{ForgeError, RepoId};
-use archipel_ops::{OpClass, OpSpec};
 
 use super::forge_flow::{forge_repo, upstream_remote};
 use super::session::Session;
@@ -156,11 +155,7 @@ impl App {
         };
         let forge = self.services.forge.clone();
         let (target, number) = (forge_repo.clone(), pr.number);
-        let spec = OpSpec::new(
-            Some(repo),
-            OpClass::Network,
-            format!("Arm auto-merge of {label}"),
-        );
+        let spec = super::forge_op(Some(repo), format!("Arm auto-merge of {label}"));
         let armed: Result<AutoMergeReport, ForgeError> = self
             .scheduler
             .submit(spec, move |_| {
@@ -222,11 +217,7 @@ impl App {
         if pr.auto_merge {
             let forge = self.services.forge.clone();
             let (target, number) = (forge_repo.clone(), pr.number);
-            let spec = OpSpec::new(
-                Some(repo),
-                OpClass::Network,
-                format!("Cancel auto-merge of {label}"),
-            );
+            let spec = super::forge_op(Some(repo), format!("Cancel auto-merge of {label}"));
             self.scheduler
                 .submit(spec, move |_| {
                     Ok(forge
@@ -280,11 +271,7 @@ impl App {
             let forge = self.services.forge.clone();
             let links = self.ext.forges.clone();
             let (path, preferred) = (row.path.clone(), upstream_remote(&row));
-            let spec = OpSpec::new(
-                Some(row.id),
-                OpClass::Network,
-                format!("Locate {} on its forge", row.name),
-            );
+            let spec = super::forge_op(Some(row.id), format!("Locate {} on its forge", row.name));
             let located = self.scheduler.submit(spec, move |_| {
                 forge_repo(&git, &forge, &links, &path, preferred.as_deref())
             });
@@ -421,11 +408,7 @@ impl App {
         let forge = self.services.forge.clone();
         let (target, source, from_fork) =
             (watch.forge.clone(), watch.source.clone(), watch.from_fork);
-        let spec = OpSpec::new(
-            Some(repo),
-            OpClass::Network,
-            format!("Auto-merge: check {label}"),
-        );
+        let spec = super::forge_op(Some(repo), format!("Auto-merge: check {label}"));
         let read = self
             .scheduler
             .submit(spec, move |_| {
@@ -482,7 +465,7 @@ impl App {
         };
         let forge = self.services.forge.clone();
         let target = watch.forge.clone();
-        let spec = OpSpec::new(Some(repo), OpClass::Network, format!("Auto-merge {label}"));
+        let spec = super::forge_op(Some(repo), format!("Auto-merge {label}"));
         let merged = self
             .scheduler
             .submit(spec, move |_| {
