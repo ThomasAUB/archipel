@@ -12,6 +12,7 @@ use archipel_model::changes::FileChange;
 use archipel_model::ports::DiffSide;
 use gpui_kit::{AppContext as _, Context};
 
+use crate::conventional;
 use crate::diff_view::{self, DiffDoc};
 use crate::latest::Latest;
 use crate::staging::Staging;
@@ -49,9 +50,26 @@ pub(crate) trait WorkingCopy: Staging {
 /// side, else moved to the file that took its place, else closed.
 pub(crate) fn load_changes<V: WorkingCopy>(v: &mut V, cx: &mut Context<V>) {
     let status = v.core().repo_actions().ports().status.clone();
+    let diffs = v.core().diff_reader();
     let path = v.repo_path().clone();
     let read = v.change_reads().begin();
-    let task = cx.background_spawn(async move { status.changes(&path).map_err(|e| e.to_string()) });
+    // With the staged changes, the staged file with the most changed lines:
+    // a scope the commit box suggests.
+    let task = cx.background_spawn(async move {
+        let changes = status.changes(&path).map_err(|e| e.to_string())?;
+        let most_changed = if changes.iter().any(FileChange::is_staged) {
+            match diffs.staged_numstat(&path) {
+                Ok(files) => conventional::most_changed(files),
+                Err(e) => {
+                    tracing::debug!(error = %e, "staged line counts not read");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok::<_, String>((changes, most_changed))
+    });
     cx.spawn(async move |this, cx| {
         let result = task.await;
         let _ = this.update(cx, |v, cx| {
@@ -60,7 +78,10 @@ pub(crate) fn load_changes<V: WorkingCopy>(v: &mut V, cx: &mut Context<V>) {
             }
             let before = v.changes().to_vec();
             match result {
-                Ok(changes) => v.set_changes(changes),
+                Ok((changes, most_changed)) => {
+                    v.set_changes(changes);
+                    v.panel().conventional.set_most_changed(most_changed);
+                }
                 Err(e) => v.report(e, cx),
             }
             let open = v.worktree_diff().map(|d| (d.file.clone(), d.side));

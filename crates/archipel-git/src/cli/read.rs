@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::thread;
 
 use archipel_model::changes::FileChange;
-use archipel_model::diff::FileDiff;
+use archipel_model::diff::{FileDiff, NumStat};
 use archipel_model::history::{CommitMeta, CommitText, TopologyNode, WalkOrder};
 use archipel_model::journal::{HeadRef, RefSnapshot};
 use archipel_model::ports::{
@@ -28,7 +28,7 @@ use crate::parse::insight::{
     LINGUIST_ATTRS, RECORD_FORMAT, apply_linguist_attrs, parse_blob_size, parse_count_objects,
     parse_grep_count, parse_record,
 };
-use crate::parse::numstat::{CHURN_FORMAT, parse_churn_record};
+use crate::parse::numstat::{CHURN_FORMAT, parse_churn_record, parse_numstat};
 use crate::parse::refs::{
     BRANCH_FORMAT, TAG_FORMAT, TIP_FORMAT, parse_branches, parse_tags, parse_tips,
 };
@@ -960,6 +960,21 @@ impl DiffReader for GitCli {
             }
             _ => Ok(files),
         }
+    }
+
+    fn staged_numstat(&self, repo: &RepoPath) -> Result<Vec<NumStat>, GitError> {
+        let text = self.read(
+            repo,
+            &[
+                "diff",
+                "--cached",
+                "-z",
+                "--numstat",
+                "--no-renames",
+                "--no-ext-diff",
+            ],
+        )?;
+        parse_numstat(&text)
     }
 }
 
