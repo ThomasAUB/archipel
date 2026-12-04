@@ -809,9 +809,14 @@ impl App {
     /// the last one read) finds the run of an earlier commit (just pushed:
     /// the forge takes a moment to register the new runs): followed closely
     /// for a while, as after opening a pull request.
+    ///
+    /// Not on the first read of the repo since the project opened: nothing
+    /// moved, the branch's last commit just has no run of its own (CI
+    /// skipped, or not set up for it). Followed, every such repo would be
+    /// read every `ci_poll_secs` for [`CI_WATCH_SECS`] at each start.
     fn watch_outdated_ci(&self, s: &mut Session, repo: RepoId, key: &ForgeKey, outdated: bool) {
-        let first = s.forge_checked.get(&repo).is_none_or(|(k, _)| k != key);
-        if outdated && first && self.settings.ci_poll_secs != 0 {
+        let moved = s.forge_checked.get(&repo).is_some_and(|(k, _)| k != key);
+        if outdated && moved && self.settings.ci_poll_secs != 0 {
             let until = Instant::now() + Duration::from_secs(CI_WATCH_SECS);
             s.ci_watch.insert(repo, until);
         }

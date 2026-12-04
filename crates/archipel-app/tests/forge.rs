@@ -1186,6 +1186,41 @@ fn a_forge_read_looks_for_no_conflict() {
 }
 
 #[test]
+fn ci_already_outdated_when_the_project_opens_is_not_followed() {
+    let e = env_with(Settings {
+        ci_poll_secs: 1,
+        ..Settings::default()
+    });
+    let r0 = e.repos[0].clone();
+    // The branch's last commit has no run of its own (CI skipped): the
+    // last run is of the commit before.
+    e.git.with_repo(&r0, |r| {
+        r.summary.head_oid = Some(oid(2));
+        r.refs.insert("refs/heads/feat/x".into(), oid(2));
+        r.refs.insert("refs/remotes/origin/feat/x".into(), oid(2));
+    });
+    e.forge
+        .with_ci("acme/r0", "feat/x", ci_run_of(CiState::Success, oid(1)));
+    // r1's pending run would be followed, rightly: settled here.
+    e.forge
+        .with_ci("acme/r1", "feat/x", ci_run(CiState::Success));
+    sign_in(&e);
+    // Opened again signed in, as when Archipel starts: the first read of
+    // each repo is signed in.
+    e.app.open_project(&p_id()).unwrap();
+    wait_until(
+        "outdated CI",
+        || matches!(ci_of(&e, &r0), BranchCi::Outdated { ref tip, .. } if *tip == oid(2).to_hex()),
+    );
+    // Nothing moved since the project opened: not read again every
+    // `ci_poll_secs` (1 s here) as after a push.
+    std::thread::sleep(Duration::from_millis(1000));
+    let reads = e.forge.reads();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(e.forge.reads(), reads, "read again without a push");
+}
+
+#[test]
 fn refresh_fetches_and_reads_the_forge_again() {
     let e = env();
     sign_in(&e);
