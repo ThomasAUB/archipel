@@ -117,6 +117,7 @@ impl Workspace {
                 self.open_menu(Menu::Theme, Point::new(size.width, size.height), cx);
             }
             "app.copy_diagnostics" => self.copy_diagnostics(cx),
+            "app.about" => self.open_about(window, cx),
             "window.new" => crate::windows::open(cx, None),
             "window.next" => self.cycle_window(true, window, cx),
             "window.previous" => self.cycle_window(false, window, cx),
@@ -299,6 +300,15 @@ impl Workspace {
                 core.open_project(&id)
             });
         });
+    }
+
+    /// Opens About Archipel: version, release date, contributors.
+    pub(super) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let about = cx.new(|cx| crate::about::About::new(window, cx));
+        let sub = cx.subscribe_in(&about, window, |this, _, e, window, cx| match e {
+            crate::about::AboutEvent::Closed => this.close_overlay(window, cx),
+        });
+        self.show_overlay(Overlay::About(about), sub, cx);
     }
 
     /// Opens the New Repository dialog (issue #68).
