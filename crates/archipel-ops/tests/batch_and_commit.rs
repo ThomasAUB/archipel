@@ -440,6 +440,90 @@ fn one_line_at_a_time() {
     assert!(repo.git(&["diff", "--cached"]).unwrap().contains("+LINE 2"));
 }
 
+/// A new file staged a line at a time: staged and unstaged both, the
+/// staged diff holding the lines staged, the unstaged one showing them as
+/// unchanged.
+#[test]
+fn lines_of_a_new_file() {
+    let o = ops();
+    let repo = TestRepo::new().unwrap();
+    repo.write("base.txt", "base\n").unwrap();
+    repo.commit_all("init").unwrap();
+    repo.write("new.txt", "one\ntwo\nthree\n").unwrap();
+    let path = RepoPath::new(repo.path());
+    let cli = GitCli::default();
+    let diff = |side: DiffSide| {
+        cli.worktree_diff(&path, side, Some("new.txt"))
+            .unwrap()
+            .remove(0)
+    };
+    let at = |diff: &archipel_model::diff::FileDiff, content: &str| {
+        let l = diff.hunks[0]
+            .lines
+            .iter()
+            .position(|l| l.content == content)
+            .unwrap();
+        vec![(0, vec![l])]
+    };
+
+    // Stage "two" alone.
+    let untracked = diff(DiffSide::Unstaged);
+    let patch =
+        selection_patch(&untracked, &at(&untracked, "two"), PatchDirection::Forward).unwrap();
+    o.actions
+        .apply_patch(&path, &patch, PatchDirection::Forward)
+        .unwrap();
+    assert_eq!(git(repo.path(), &["show", ":new.txt"]).unwrap(), "two");
+    let status = repo.git(&["status", "--porcelain"]).unwrap();
+    assert!(status.contains("AM new.txt"), "{status}");
+    let unstaged = diff(DiffSide::Unstaged);
+    let origins: Vec<(LineOrigin, &str)> = unstaged.hunks[0]
+        .lines
+        .iter()
+        .map(|l| (l.origin, l.content.as_str()))
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            (LineOrigin::Added, "one"),
+            (LineOrigin::Context, "two"),
+            (LineOrigin::Added, "three")
+        ]
+    );
+
+    // Stage "three" too, then unstage "two": "three" stays staged.
+    let patch =
+        selection_patch(&unstaged, &at(&unstaged, "three"), PatchDirection::Forward).unwrap();
+    o.actions
+        .apply_patch(&path, &patch, PatchDirection::Forward)
+        .unwrap();
+    let staged = diff(DiffSide::Staged);
+    let patch = selection_patch(&staged, &at(&staged, "two"), PatchDirection::Reverse).unwrap();
+    o.actions
+        .apply_patch(&path, &patch, PatchDirection::Reverse)
+        .unwrap();
+    assert_eq!(git(repo.path(), &["show", ":new.txt"]).unwrap(), "three");
+
+    // Unstage its last line: the file is untracked again.
+    let staged = diff(DiffSide::Staged);
+    let patch = selection_patch(&staged, &at(&staged, "three"), PatchDirection::Reverse).unwrap();
+    o.actions
+        .apply_patch(&path, &patch, PatchDirection::Reverse)
+        .unwrap();
+    let status = repo.git(&["status", "--porcelain"]).unwrap();
+    assert!(status.contains("?? new.txt"), "{status}");
+
+    // Discard one line of the untracked file.
+    let untracked = diff(DiffSide::Unstaged);
+    let patch =
+        selection_patch(&untracked, &at(&untracked, "one"), PatchDirection::Reverse).unwrap();
+    o.actions.discard_patch(&path, "new.txt", &patch).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("new.txt")).unwrap(),
+        "two\nthree\n"
+    );
+}
+
 #[test]
 fn saving_an_edited_file_refuses_a_change_made_meanwhile() {
     let o = ops();
