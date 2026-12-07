@@ -1213,11 +1213,17 @@ fn ci_already_outdated_when_the_project_opens_is_not_followed() {
         || matches!(ci_of(&e, &r0), BranchCi::Outdated { ref tip, .. } if *tip == oid(2).to_hex()),
     );
     // Nothing moved since the project opened: not read again every
-    // `ci_poll_secs` (1 s here) as after a push.
+    // `ci_poll_secs` (1 s here) as after a push. Only r0's reads count:
+    // the other repos' first reads may still land in the window on a
+    // slow machine.
     std::thread::sleep(Duration::from_millis(1000));
-    let reads = e.forge.reads();
+    let reads = e.forge.reads_of("acme/r0");
     std::thread::sleep(Duration::from_millis(2500));
-    assert_eq!(e.forge.reads(), reads, "read again without a push");
+    assert_eq!(
+        e.forge.reads_of("acme/r0"),
+        reads,
+        "read again without a push"
+    );
 }
 
 #[test]
