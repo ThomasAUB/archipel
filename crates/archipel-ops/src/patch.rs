@@ -9,9 +9,14 @@
 //!   patch is applied with `--reverse`, [`PatchDirection::Reverse`].
 //!
 //! Unselected lines are turned into context or dropped so the patch applies
-//! exactly to the index. Binary, truncated, added/deleted/renamed files and
+//! exactly to the index. Binary, truncated, deleted and renamed files and
 //! selections touching a missing final newline are refused: the caller falls
 //! back to file-level staging with the returned message.
+//!
+//! An added file (untracked, or new in the index) is taken line by line
+//! too: staging some of its lines adds the file to the index with just
+//! those lines, so it is both staged and unstaged, the rest of it left to
+//! stage; unstaging or discarding all of its lines removes it.
 
 use std::fmt::Write as _;
 
@@ -25,22 +30,49 @@ fn refuse(reason: &str) -> OpError {
     OpError::Refused(format!("{reason}; stage the whole file instead"))
 }
 
-fn header(file: &FileDiff) -> Result<String, OpError> {
+/// The patch's file header. An added file's patch creates the file when
+/// `creates`: staging lines of a file the index does not have yet, or
+/// taking every line back (applied in reverse, it removes the file); else
+/// it changes the file the target already has.
+fn header(file: &FileDiff, creates: bool) -> Result<String, OpError> {
     if file.binary {
         return Err(refuse("binary files cannot be staged partially"));
     }
     if file.truncated {
         return Err(refuse("the diff is too large to be staged partially"));
     }
-    if file.kind != ChangeKind::Modified {
-        return Err(refuse(
-            "added, deleted or renamed files cannot be staged partially",
-        ));
-    }
     let path = file.display_path();
+    match file.kind {
+        ChangeKind::Added if creates => {
+            return Ok(format!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+            ));
+        }
+        ChangeKind::Modified | ChangeKind::Added => {}
+        _ => {
+            return Err(refuse(
+                "deleted or renamed files cannot be staged partially",
+            ));
+        }
+    }
     Ok(format!(
         "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
     ))
+}
+
+/// Whether `selection` picks every changed line of `file`.
+fn picks_all(file: &FileDiff, selection: &[(usize, Vec<usize>)]) -> bool {
+    file.hunks.iter().enumerate().all(|(h, hunk)| {
+        hunk.lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.origin != LineOrigin::Context)
+            .all(|(l, _)| {
+                selection
+                    .iter()
+                    .any(|(sh, lines)| *sh == h && lines.contains(&l))
+            })
+    })
 }
 
 /// Patch staging (or unstaging) one whole hunk.
@@ -74,7 +106,10 @@ pub fn selection_patch(
     selection: &[(usize, Vec<usize>)],
     direction: PatchDirection,
 ) -> Result<String, OpError> {
-    let mut out = header(file)?;
+    // An added file: staging creates it in the index; unstaging or
+    // discarding some of its lines changes it, all of them removes it.
+    let creates = direction == PatchDirection::Forward || picks_all(file, selection);
+    let mut out = header(file, creates)?;
     let mut picks: Vec<&(usize, Vec<usize>)> = selection.iter().collect();
     picks.sort_by_key(|(h, _)| *h);
     // Lines added minus lines removed by the hunks already written, which
@@ -333,6 +368,34 @@ mod tests {
             p.ends_with("@@ -1,2 +1,3 @@\n a\n x\n+y\n@@ -11,2 +12,1 @@\n k\n-z\n"),
             "{p}"
         );
+    }
+
+    #[test]
+    fn an_added_file_is_created_or_changed() {
+        let mut f = file(vec![
+            line(LineOrigin::Added, "a"),
+            line(LineOrigin::Added, "b"),
+            line(LineOrigin::Added, "c"),
+        ]);
+        f.kind = ChangeKind::Added;
+        f.old_path = None;
+        f.hunks[0].old_start = 0;
+        f.hunks[0].old_lines = 0;
+        // Staging creates the file with the picked lines only.
+        let p = lines_patch(&f, 0, &[1], PatchDirection::Forward).unwrap();
+        assert!(p.contains("new file mode"), "{p}");
+        assert!(
+            p.ends_with("--- /dev/null\n+++ b/f.txt\n@@ -0,0 +1,1 @@\n+b\n"),
+            "{p}"
+        );
+        // Taking some lines back changes it, the others as context.
+        let p = lines_patch(&f, 0, &[1], PatchDirection::Reverse).unwrap();
+        assert!(!p.contains("new file mode"), "{p}");
+        assert!(p.ends_with("@@ -1,2 +1,3 @@\n a\n+b\n c\n"), "{p}");
+        // All of them: in reverse, the patch removes the file.
+        let p = lines_patch(&f, 0, &[0, 1, 2], PatchDirection::Reverse).unwrap();
+        assert!(p.contains("new file mode"), "{p}");
+        assert!(p.ends_with("@@ -0,0 +1,3 @@\n+a\n+b\n+c\n"), "{p}");
     }
 
     #[test]
