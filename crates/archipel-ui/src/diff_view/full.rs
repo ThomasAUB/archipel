@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use archipel_model::changes::ChangeKind;
+use archipel_model::changes::{ChangeKind, FileState};
 use archipel_model::diff::{DiffLine, FileDiff, LineOrigin};
 use archipel_model::ports::DiffSide;
 use gpui_kit::Context;
@@ -83,6 +83,30 @@ fn expandable(file: &FileDiff) -> bool {
         && !matches!(file.kind, ChangeKind::Added | ChangeKind::Deleted)
 }
 
+/// Whether the open diff is the unstaged part of a file new in the index
+/// (partly staged): all of it goes in the commit, so it shows whole, the
+/// staged lines as unchanged ones.
+pub(super) fn forced<V: Staging>(v: &V) -> bool {
+    let Some((file, DiffSide::Unstaged)) = v.open_file() else {
+        return false;
+    };
+    v.changes().iter().any(|c| {
+        c.path == file
+            && matches!(
+                c.state,
+                FileState::Tracked {
+                    staged: ChangeKind::Added,
+                    ..
+                }
+            )
+    })
+}
+
+/// Whether the view shows whole files: asked, or [`forced`].
+fn whole<V: Staging>(v: &mut V) -> bool {
+    v.panel().full_file || forced(v)
+}
+
 /// Whether `doc` reads differently as the whole file: the toggle shows.
 pub(super) fn offered(doc: &DiffDoc) -> bool {
     doc.files.iter().any(expandable)
@@ -107,7 +131,7 @@ pub(super) fn shown<V: Staging>(
     side: Option<DiffSide>,
     cx: &mut Context<V>,
 ) -> Arc<DiffDoc> {
-    if !v.panel().full_file || !offered(base) {
+    if !whole(v) || !offered(base) {
         return base.clone();
     }
     if let Some((read_for, full)) = &v.panel().full
@@ -163,7 +187,7 @@ pub(super) fn shown<V: Staging>(
 /// The doc shown for `base` (its whole-file version when read), without
 /// starting a read: for keys on the view.
 pub(super) fn cached<V: Staging>(v: &mut V, base: &Arc<DiffDoc>) -> Arc<DiffDoc> {
-    let on = v.panel().full_file;
+    let on = whole(v);
     match &v.panel().full {
         Some((read_for, Some(full))) if on && Arc::ptr_eq(read_for, base) => full.clone(),
         _ => base.clone(),

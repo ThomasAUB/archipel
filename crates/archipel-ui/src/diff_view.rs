@@ -1623,7 +1623,7 @@ fn empty_note(side: Option<DiffSide>) -> &'static str {
 /// The whole file in place of the changes only, when asked and `offered`
 /// (a text diff shown as lines): the list's id (each mode keeps its own
 /// scroll), the doc to show, and whether the whole file shows (`None`: no
-/// toggle).
+/// toggle, as for the rest of a file new in the index, always whole).
 fn whole_file<V: Staging>(
     v: &mut V,
     id: SharedString,
@@ -1635,14 +1635,15 @@ fn whole_file<V: Staging>(
     let Some(base) = doc.clone().filter(|d| offered && full::offered(d)) else {
         return (id, doc, None);
     };
-    if !v.panel().full_file {
+    let forced = full::forced(v);
+    if !v.panel().full_file && !forced {
         return (id, Some(base), Some(false));
     }
     let shown = full::shown(v, &base, side, cx);
     (
         SharedString::from(format!("{id}-full")),
         Some(shown),
-        Some(true),
+        (!forced).then_some(true),
     )
 }
 
