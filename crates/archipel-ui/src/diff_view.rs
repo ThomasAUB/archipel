@@ -2,7 +2,9 @@
 //! diff flattened into fixed-height rows and rendered virtualized. On a
 //! working-copy diff, hunks have stage / unstage / discard buttons, and
 //! changed lines can be selected (click, Ctrl+click, Shift+click) to stage,
-//! unstage or discard just them, and the file can be edited in place
+//! unstage or discard just them, or staged, unstaged or discarded one at
+//! a time with the buttons the mouse over a line shows at the start of its
+//! gutter, and the file can be edited in place
 //! (Edit, or a double-click on a line; see [`crate::file_edit`]). An
 //! unstaged diff names the file's line ending, with a button converting
 //! it to the other (LF ↔ CRLF). Lines are syntax highlighted after the
@@ -31,6 +33,7 @@ use archipel_model::ports::DiffSide;
 use archipel_model::requests::PatchDirection;
 use archipel_ops::patch::selection_patch;
 use archipel_theme::ColorToken as T;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -50,7 +53,8 @@ use crate::staging::{Staging, arm_discard};
 use crate::syntax::{self, LineHighlighter, Spans};
 use crate::theme::{code_row_height, color, mono_font};
 use crate::widgets::{
-    button, context_menu, menu_item, popup_at, scroll_list, steady_button, steady_label, unmodified,
+    button, context_menu, icon_button, menu_item, popup_at, scroll_list, steady_button,
+    steady_label, unmodified,
 };
 
 mod find;
@@ -1060,18 +1064,86 @@ fn render_diff_row<V: Staging>(
             .child(note)
             .into_any_element(),
         DiffRow::Hunk(f, h) => render_hunk_header(base, doc, index, (f, h), side, armed, cx),
-        DiffRow::Line(..) | DiffRow::Gap(..) => render_line_row(doc, index, row, side, wrap, cx),
+        DiffRow::Line(..) | DiffRow::Gap(..) => {
+            render_line_row(doc, index, row, side, armed, wrap, cx)
+        }
     }
 }
 
+/// The key a line's Discard button arms.
+fn line_arm_key(doc: &DiffDoc, (f, h, l): (usize, usize, usize)) -> String {
+    format!("\0line-{}-{h}-{l}", doc.files[f].display_path())
+}
+
+/// The buttons of a working-copy line, at the start of its gutter: one
+/// per action on `side` (Discard, Stage or Unstage), on the changed line
+/// `target` alone. Shown while the mouse is over the row named `group`,
+/// an armed Discard until it fires or times out. Without `target` (an
+/// unchanged line) the slot stays empty, as wide, to keep the gutters in
+/// line.
+fn line_actions<V: Staging>(
+    doc: &Arc<DiffDoc>,
+    side: DiffSide,
+    target: Option<(usize, usize, usize)>,
+    armed: Option<&str>,
+    group: &SharedString,
+    cx: &mut Context<V>,
+) -> Div {
+    let actions = PartAction::for_side(side);
+    #[allow(clippy::cast_precision_loss)] // one or two buttons
+    let slot = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.0))
+        .w(px(18.0 * actions.len() as f32));
+    let Some(target @ (f, h, l)) = target else {
+        return slot;
+    };
+    let key = line_arm_key(doc, target);
+    let danger = color(cx, T::StatusError);
+    slot.children(actions.iter().map(|&action| {
+        let (icon, tooltip) = match action {
+            PartAction::Stage => (IconName::Plus, "Stage this line"),
+            PartAction::Unstage => (IconName::Minus, "Unstage this line"),
+            PartAction::Discard => (IconName::Undo2, "Discard this line (click twice)"),
+        };
+        let lit = action == PartAction::Discard && armed == Some(key.as_str());
+        let (doc, key) = (doc.clone(), key.clone());
+        icon_button(
+            SharedString::from(format!("line-{}-{f}-{h}-{l}", action.verb())),
+            icon,
+            tooltip,
+            cx,
+        )
+        // Slim enough for the diff's tight rows.
+        .p(px(1.0))
+        .when(lit, |b| b.bg(danger.opacity(0.35)))
+        .when(!lit, |b| {
+            b.opacity(0.0)
+                .group_hover(group.clone(), |s| s.opacity(1.0))
+        })
+        // Neither picks the line nor starts selecting its text.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |v: &mut V, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            run_part(v, &doc, f, &[(h, vec![l])], action, key.clone(), cx);
+        }))
+    }))
+}
+
 /// A diff line's row, or an unchanged line's around the hunks: changed
-/// lines can be picked on a working copy, and a double-click on any line
-/// edits the file (from a commit's diff, as it is in the working copy).
+/// lines can be picked on a working copy, or staged, unstaged or discarded
+/// alone with the buttons the mouse over them shows, and a double-click on
+/// any line edits the file (from a commit's diff, as it is in the working
+/// copy).
+#[allow(clippy::too_many_arguments)] // the row and how it is shown
 fn render_line_row<V: Staging>(
     doc: &Arc<DiffDoc>,
     index: usize,
     row: DiffRow,
     side: Option<DiffSide>,
+    armed: Option<&str>,
     wrap: bool,
     cx: &mut Context<V>,
 ) -> AnyElement {
@@ -1097,6 +1169,11 @@ fn render_line_row<V: Staging>(
         .text_selection()
         .on_row(index, doc.row_text(index).len());
     let marks = doc.find_marks(index);
+    let group = SharedString::from(format!("diff-line-{index}"));
+    let actions = side.map(|side| {
+        let target = picked.map(|h| (f, h, l));
+        line_actions(doc, side, target, armed, &group, cx)
+    });
     let (row, layout) = diff_line_row(
         line,
         &spans,
@@ -1104,13 +1181,14 @@ fn render_line_row<V: Staging>(
         selected,
         text,
         &marks,
+        actions,
         wrap,
         cx,
     );
     // A commit's diff edits the file as it is in the working copy.
     let editable = doc.editable(f);
     let row = text_handlers(
-        row.id(SharedString::from(format!("diff-line-{index}"))),
+        row.group(group.clone()).id(group),
         doc,
         index,
         layout,
@@ -1262,8 +1340,9 @@ fn text_handlers<V: Staging>(
 /// One line of a hunk: line-number gutter, +/- marker, then the file's
 /// text, colored by `spans`, with the `text` selected on it (and whether
 /// its line break is) drawn over them, and the text's layout. A
-/// `selected` line has its gutter in the accent color. With `wrap` the
-/// text wraps at the row's width, the row growing as tall as it.
+/// `selected` line has its gutter in the accent color. The gutter starts
+/// with `actions`, a working-copy line's buttons. With `wrap` the text
+/// wraps at the row's width, the row growing as tall as it.
 #[allow(clippy::too_many_arguments)] // a line and its marks
 fn diff_line_row(
     line: &DiffLine,
@@ -1272,6 +1351,7 @@ fn diff_line_row(
     selected: bool,
     text: Option<(Range<usize>, bool)>,
     marks: &[(Range<usize>, bool)],
+    actions: Option<Div>,
     wrap: bool,
     cx: &App,
 ) -> (Div, TextLayout) {
@@ -1349,6 +1429,7 @@ fn diff_line_row(
                 .border_r_1()
                 .border_color(color(cx, T::BorderSubtle))
                 .text_color(color(cx, if selected { T::AccentFg } else { T::FgSubtle }))
+                .children(actions)
                 .child(format!(
                     "{:>width$} {:>width$}",
                     number(line.old_lineno),
