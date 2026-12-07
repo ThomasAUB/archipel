@@ -234,6 +234,7 @@ An Overlay sits on a transparent backdrop: clicking outside it dismisses it
 | **Remove Worktree Dialog** | What removing a worktree would lose (changes, unpushed commits, operation in progress with an Abort button), Also delete branch; **Remove anyway…** needs a second click. Undo (`Ctrl+Z` on the repo) brings it back. | Worktree Menu, Graph Menu |
 | **New Worktree Set Dialog** | Name (the branch), Set Folder, one row per repo (base, "new branch" / "branch exists → use it" / blocked when checked out elsewhere), Init submodules, Copy local files; per-repo result with Retry failed, Copy folder path, Reveal folder. ([worktree_set_dialog.rs](../crates/archipel-ui/src/worktree_set_dialog.rs)) | Set Selector, Action Palette |
 | **Finish Set Dialog** | Each member with what removing it would lose (safe ones checked, in progress not checkable), delete branch per member; removes the Set Folder when empty. | Set Selector, Action Palette |
+| **About** | Version, release date and time (or the built commit's, for a development build), commit, contributors; Copy version, repository link; framed by a git graph in the lane colors, the version tagged on its last commit. ([about.rs](../crates/archipel-ui/src/about.rs)) | Action Palette: About Archipel |
 | **Context Menus** | Row Menu (with the **Worktree Menu** entries on worktree rows), Category Menu, Tab Menu, Set Selector menu (Workspace); Graph Menu, Drop Menu (Repo View). | Right-click |
 
 ## 8. Worktrees

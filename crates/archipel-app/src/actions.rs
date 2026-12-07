@@ -424,6 +424,11 @@ impl ActionRegistry {
         ));
         r.register(ui("settings.appearance", "Appearance and themes…", always));
         r.register(ui("app.copy_diagnostics", "Copy diagnostics", always));
+        r.register(ui(
+            "app.about",
+            "About Archipel: version, release date, contributors",
+            always,
+        ));
         r.register(Arc::new(SimpleAction::new(
             "repos.refresh",
             "Refresh: reload, fetch, pull request and CI status",

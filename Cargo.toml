@@ -5,6 +5,8 @@ members = ["crates/*", "tools/fixtures", "xtask"]
 
 [workspace.package]
 version = "0.17.0"
+# Shown in About Archipel: add yourself with your first contribution.
+authors = ["Thomas Aubert", "Tim Behety"]
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ThomasAUB/archipel"
