@@ -38,8 +38,8 @@ use gpui_kit::{
     EntityId, HighlightStyle, ImageFormat, KeyDownEvent, ListAlignment,
     ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollStrategy, SharedString, Stateful,
-    StyledText, TextLayout, UniformList, UniformListScrollHandle, Window, canvas, div, list, point,
-    px, uniform_list,
+    StyledText, TextLayout, UnderlineStyle, UniformList, UniformListScrollHandle, Window, canvas,
+    div, list, point, px, uniform_list,
 };
 
 use crate::file_edit::{self, LineEnding};
@@ -1294,21 +1294,36 @@ fn diff_line_row(
     let number = |n: Option<u32>| n.map_or_else(String::new, |n| n.to_string());
     // Over the syntax and diff colors, in light and dark themes alike.
     let sel_bg = color(cx, T::Accent).opacity(0.35);
-    // The find bar's matches, the current one stronger.
+    // The find bar's matches must stand out over the syntax and diff
+    // colors: the current one solid, its text in the app background color
+    // (the pair the theme editor checks for contrast); the others a
+    // stronger tint, underlined.
     let found = color(cx, T::StatusWarning);
+    let on_found = color(cx, T::BgApp);
     let range = text.as_ref().map(|(r, _)| r);
     let styled = StyledText::new(line.content.trim_end_matches('\r').to_owned()).with_highlights(
         find::with_marks(select::runs(spans, range), marks)
             .into_iter()
             .map(|(range, token, selected, mark)| {
-                let background = if selected {
-                    Some(sel_bg)
-                } else {
-                    mark.map(|current| found.opacity(if current { 0.7 } else { 0.3 }))
+                let syntax = token.map(|t| color(cx, t));
+                let (background, fg, underline) = match (selected, mark) {
+                    (true, _) => (Some(sel_bg), syntax, None),
+                    (false, Some(true)) => (Some(found), Some(on_found), None),
+                    (false, Some(false)) => (
+                        Some(found.opacity(0.45)),
+                        syntax,
+                        Some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: Some(found),
+                            wavy: false,
+                        }),
+                    ),
+                    (false, None) => (None, syntax, None),
                 };
                 let style = HighlightStyle {
-                    color: token.map(|t| color(cx, t)),
+                    color: fg,
                     background_color: background,
+                    underline,
                     ..HighlightStyle::default()
                 };
                 (range, style)
