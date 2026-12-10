@@ -1177,7 +1177,7 @@ impl App {
             .await?;
         // The target branch moved on the forge: show it locally, and drop
         // the remote-tracking branch of a source branch deleted there.
-        self.fetch(&[repo], delete_source_branch);
+        self.fetch(&[repo]);
         self.load_forge(repo, true);
         self.emit(AppEvent::Notice(match &report.warning {
             Some(w) => format!("Merged {} #{number} ({w})", forge_repo.path),

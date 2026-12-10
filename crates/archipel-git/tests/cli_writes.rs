@@ -513,6 +513,15 @@ fn remote_operations_with_progress() {
     assert!(cli.fetch_background(&path, &none).unwrap());
     assert!(!cli.fetch_background(&path, &none).unwrap());
 
+    // A branch the teammate deletes on the remote leaves the
+    // remote-tracking branches at the next background fetch.
+    git(&other, &["push", "-q", "origin", "HEAD:refs/heads/gone"]).unwrap();
+    assert!(cli.fetch_background(&path, &none).unwrap());
+    assert!(cli.resolve(&path, "origin/gone").unwrap().is_some());
+    git(&other, &["push", "-q", "origin", "--delete", "gone"]).unwrap();
+    assert!(cli.fetch_background(&path, &none).unwrap());
+    assert!(cli.resolve(&path, "origin/gone").unwrap().is_none());
+
     cli.fetch(
         &path,
         &FetchRequest {

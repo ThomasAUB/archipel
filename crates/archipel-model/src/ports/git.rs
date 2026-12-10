@@ -565,10 +565,15 @@ pub trait RemoteOps: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<(), GitError>;
     /// Fetches every remote unattended (periodic background fetch): no
-    /// progress, no automatic maintenance. Returns whether any ref was
-    /// updated, so callers can skip work when nothing changed.
+    /// progress, no automatic maintenance, remote-tracking branches deleted
+    /// on their remote pruned. Returns whether any ref was updated (or
+    /// pruned), so callers can skip work when nothing changed.
     fn fetch_background(&self, repo: &RepoPath, cancel: &CancelToken) -> Result<bool, GitError> {
-        self.fetch(repo, &FetchRequest::default(), &NoProgress, cancel)
+        let request = FetchRequest {
+            remote: None,
+            prune: true,
+        };
+        self.fetch(repo, &request, &NoProgress, cancel)
             .map(|()| true)
     }
     /// Pulls the current branch.
