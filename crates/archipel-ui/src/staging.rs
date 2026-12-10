@@ -1145,7 +1145,13 @@ pub fn render_actions<V: Staging>(
             "Fetch",
             network,
             cx,
-            |a, p, op| a.fetch(p, &FetchRequest::default(), op, op.cancel()),
+            |a, p, op| {
+                let request = FetchRequest {
+                    remote: None,
+                    prune: true,
+                };
+                a.fetch(p, &request, op, op.cancel())
+            },
         ))
         .child(job(
             "st-pull",

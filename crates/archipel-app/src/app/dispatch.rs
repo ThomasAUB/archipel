@@ -55,7 +55,7 @@ impl App {
                 // status, read again however recent.
                 let fetchable = self.fetchable_ids();
                 if !fetchable.is_empty() {
-                    self.fetch(&fetchable, false);
+                    self.fetch(&fetchable);
                 }
                 self.refresh_forge_all();
             }
@@ -63,7 +63,7 @@ impl App {
             Command::RerunFailedCi(ids) => self.rerun_failed_ci(&ids),
             Command::CancelAutoMerge(ids) => self.cancel_auto_merges(&ids),
             Command::RefreshRepo(r) => self.refresh_repo(r),
-            Command::Fetch(ids) => self.fetch(&ids, false),
+            Command::Fetch(ids) => self.fetch(&ids),
             Command::Pull(ids) => {
                 let mode = self.settings.pull_mode;
                 self.spawn_batch("Pull", &ids, move |b, t| async move {
@@ -266,8 +266,6 @@ impl App {
         }
     }
 
-    /// Fetches every remote of `ids`; `prune` also drops the remote-tracking
-    /// branches deleted on their remote.
     /// The shown repos that fetch from somewhere: with an upstream, or
     /// fetched before. Empty when there are none (never "all").
     fn fetchable_ids(&self) -> Vec<RepoId> {
@@ -287,7 +285,9 @@ impl App {
             .unwrap_or_default()
     }
 
-    pub(super) fn fetch(&self, ids: &[RepoId], prune: bool) {
+    /// Fetches every remote of `ids`, pruning the remote-tracking branches
+    /// deleted on their remote so the tree never shows them again.
+    pub(super) fn fetch(&self, ids: &[RepoId]) {
         // Once per repo, whichever of its worktrees was picked (spec §10).
         let mut mains: Vec<RepoId> = Vec::with_capacity(ids.len());
         for id in self.resolve_targets(ids) {
@@ -300,7 +300,7 @@ impl App {
         self.auto_fetch_reset(ids);
         let request = FetchRequest {
             remote: None,
-            prune,
+            prune: true,
         };
         self.spawn_batch("Fetch", ids, move |b, t| async move {
             b.fetch_all(&t, request).await

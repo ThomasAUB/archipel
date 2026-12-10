@@ -167,7 +167,7 @@ impl App {
             .await?;
         match armed {
             Ok(report) if report.merged_now => {
-                self.fetch(&[repo], delete_source_branch);
+                self.fetch(&[repo]);
                 self.load_forge(repo, true);
                 self.emit(AppEvent::Notice(format!(
                     "Merged {label}: nothing left to wait for"
@@ -478,7 +478,7 @@ impl App {
         match merged {
             Ok(report) => {
                 self.drop_watch(repo, number, Some(generation));
-                self.fetch(&[repo], watch.delete_source_branch);
+                self.fetch(&[repo]);
                 self.load_forge(repo, true);
                 self.emit(AppEvent::Notice(match &report.warning {
                     Some(w) => format!("Merged {label}: its CI passed ({w})"),
