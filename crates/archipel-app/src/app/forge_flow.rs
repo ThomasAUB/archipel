@@ -693,6 +693,12 @@ impl App {
         let (changed, reread, poll) = {
             let mut guard = lock(&self.session);
             let Some(s) = guard.as_mut() else { return };
+            // A read this session did not ask for (one of the project before
+            // it was opened again) is dropped: recorded, its key would make
+            // the next read look like the branch moved (`watch_outdated_ci`).
+            if s.forge_pending.get(&repo) != Some(&key) {
+                return;
+            }
             s.forge_pending.remove(&repo);
             let reread = s.forge_reread.remove(&repo);
             let row = s.rows.iter_mut().find(|r| r.id == repo);
