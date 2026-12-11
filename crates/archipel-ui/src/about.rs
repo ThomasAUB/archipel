@@ -624,14 +624,14 @@ mod tests {
     #[test]
     fn the_summary_names_the_build() {
         let release = Build {
-            version: "0.18.0",
+            version: "0.19.0",
             commit: "abc123456",
             date: "2026-12-04 16:12 +0100",
             released: true,
         };
         assert_eq!(
             release.summary(),
-            "Archipel 0.18.0 (abc123456, 2026-12-04 16:12 +0100)"
+            "Archipel 0.19.0 (abc123456, 2026-12-04 16:12 +0100)"
         );
         let source = Build {
             commit: "",
@@ -639,7 +639,7 @@ mod tests {
             released: false,
             ..release
         };
-        assert_eq!(source.summary(), "Archipel 0.18.0 development build");
+        assert_eq!(source.summary(), "Archipel 0.19.0 development build");
     }
 
     /// Whether `(x, y)` lies under the card.
