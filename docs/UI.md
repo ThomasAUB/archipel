@@ -188,7 +188,7 @@ Repo Toolbar instead (`render_body`). [staging.rs](../crates/archipel-ui/src/sta
 
 | Name | What it is |
 | ---- | ---------- |
-| **Repo Actions Bar** | Fetch, Pull, Push, a pull request button (**Create PR…**, or **PR #n** when the branch has one: opens the Forge Panel on that repo; hidden when the repo is not on a forge), Stash, Pop, Undo, Redo (+ Branch in the Repo Toolbar). (`render_actions`) |
+| **Repo Actions Bar** | Fetch, Pull, Push, a pull request button (**Create PR…**, or **PR #n** when the branch has one: opens the Forge Panel on that repo; hidden when the repo is not on a forge), Stash, Pop, Undo, Redo (+ Branch in the Repo Toolbar). Right-click on Push opens the **Push Menu**: "Push *branch* to" each remote (`origin` first, the upstream's ticked, URL as tooltip); another remote is pushed to and tracked from then on. (`render_actions`) |
 | **Operation Banner** | Shown while a merge, rebase, cherry-pick or revert is in progress: Continue / Abort. |
 | **Branch Section** | Switch to another local branch or create one. |
 | **Unstaged Files** | Working-tree changes, with Stage all / Discard all and per-file stage / discard. Discard asks for a second click. |
@@ -207,6 +207,7 @@ Shown as the Open Diff (Repo View) and as the Quick Edit Diff (Dashboard).
 | **Diff Header** | File name, side (**Staged** / **Unstaged**), and **Edit** on a working-copy diff. |
 | **Hunk Buttons** | Stage / Unstage / Discard on each hunk of a working-copy diff. |
 | **Line Selection** | Changed lines picked with click, Ctrl+click, Shift+click; a **Selection Bar** offers Stage / Unstage / Discard lines and Clear. |
+| **Line Buttons** | At the start of a working-copy line's gutter, shown while the mouse is over the row: ↶ Discard (click twice, lit while armed) and + Stage on an unstaged diff, − Unstage on a staged one; each acts on that line alone. (`line_actions`) |
 | **Text Selection** | Code selected with the mouse: drag, double-click a word, triple-click a line, Shift+click extends; a drag past an edge scrolls that way. On a working-copy diff a click still picks lines and a double-click still edits, so only a drag (or Shift+click once text is selected) selects text there. Drawn over the syntax colors. `Ctrl+C` copies the code alone (no line numbers, `+` / `-` markers or hunk headers), `Ctrl+Shift+C` as a patch; `Esc` drops it. ([select.rs](../crates/archipel-ui/src/diff_view/select.rs)) |
 | **Diff Menu** | Right-click on a line or hunk header: **Copy** and **Copy as patch** (with text selected), **Copy line**, **Copy hunk** (as a patch). |
 | **File Editor** | Replaces the Diff View to edit the file in place (Edit or double-click a line): Save (`Ctrl+S`), Cancel (`Esc`). An **EDIT MODE** label leads the header and the editor is framed in the same (warning) color. ([file_edit.rs](../crates/archipel-ui/src/file_edit.rs)) |
@@ -233,7 +234,8 @@ An Overlay sits on a transparent backdrop: clicking outside it dismisses it
 | **Remove Worktree Dialog** | What removing a worktree would lose (changes, unpushed commits, operation in progress with an Abort button), Also delete branch; **Remove anyway…** needs a second click. Undo (`Ctrl+Z` on the repo) brings it back. | Worktree Menu, Graph Menu |
 | **New Worktree Set Dialog** | Name (the branch), Set Folder, one row per repo (base, "new branch" / "branch exists → use it" / blocked when checked out elsewhere), Init submodules, Copy local files; per-repo result with Retry failed, Copy folder path, Reveal folder. ([worktree_set_dialog.rs](../crates/archipel-ui/src/worktree_set_dialog.rs)) | Set Selector, Action Palette |
 | **Finish Set Dialog** | Each member with what removing it would lose (safe ones checked, in progress not checkable), delete branch per member; removes the Set Folder when empty. | Set Selector, Action Palette |
-| **Context Menus** | Row Menu (with the **Worktree Menu** entries on worktree rows), Category Menu, Tab Menu, Set Selector menu (Workspace); Graph Menu, Drop Menu (Repo View). | Right-click |
+| **About** | Version, release date and time (or the built commit's, for a development build), commit, contributors; Copy version, repository link; framed by a git graph in the lane colors, the version tagged on its last commit. ([about.rs](../crates/archipel-ui/src/about.rs)) | Action Palette: About Archipel |
+| **Context Menus** | Row Menu (with the **Worktree Menu** entries on worktree rows), Category Menu, Tab Menu, Set Selector menu (Workspace); Graph Menu, Drop Menu (Repo View); Push Menu (Repo Actions Bar). | Right-click |
 
 ## 8. Worktrees
 

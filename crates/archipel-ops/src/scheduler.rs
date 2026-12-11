@@ -50,6 +50,8 @@ pub struct OpSpec {
     pub class: OpClass,
     /// Human readable label for the operations drawer.
     pub label: String,
+    /// The operation only calls a forge's API ([`Self::forge_only`]).
+    pub forge_only: bool,
 }
 
 impl OpSpec {
@@ -60,7 +62,17 @@ impl OpSpec {
             repo,
             class,
             label: label.into(),
+            forge_only: false,
         }
+    }
+
+    /// Marks an operation that only calls a forge's API (a status read, a
+    /// pull request merged on the forge): it changes nothing in the
+    /// repository, so leaves no conflict to look for.
+    #[must_use]
+    pub fn forge_only(mut self) -> Self {
+        self.forge_only = true;
+        self
     }
 }
 
@@ -88,6 +100,8 @@ pub struct OpEvent {
     pub class: OpClass,
     /// Label given at submission.
     pub label: String,
+    /// Whether it only calls a forge's API ([`OpSpec::forge_only`]).
+    pub forge_only: bool,
     /// What happened.
     pub kind: OpEventKind,
 }
@@ -134,6 +148,7 @@ impl OpContext {
             repo: self.spec.repo,
             class: self.spec.class,
             label: self.spec.label.clone(),
+            forge_only: self.spec.forge_only,
             kind,
         });
     }

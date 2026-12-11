@@ -18,6 +18,7 @@ gpui_kit::assets::icon_assets!(
         GitBranchPlus,
         GitPullRequest,
         GitPullRequestCreate,
+        Tag,
     ]
 );
 
@@ -59,11 +60,62 @@ mod tests {
             IconName::GitBranchPlus,
             IconName::GitPullRequest,
             IconName::GitPullRequestCreate,
+            IconName::Tag,
             IconName::Undo2,
             IconName::Redo2,
         ] {
             let path = icon.path();
             assert!(AppAssets.load(&path).unwrap().is_some(), "{path}");
+        }
+    }
+
+    /// Every `IconName::X` written in the UI's sources loads: a missing one
+    /// draws nothing and logs an error on each frame it is drawn.
+    #[test]
+    fn every_icon_the_ui_uses_loads() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let mut texts = Vec::new();
+        sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut texts,
+        );
+        let mut used: Vec<&str> = texts
+            .iter()
+            .flat_map(|t| t.split("IconName::").skip(1))
+            .map(|rest| {
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric())
+                    .unwrap_or(rest.len());
+                &rest[..end]
+            })
+            // Variants only (`Tag`), not the constants (`ALL`).
+            .filter(|name| {
+                name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && name.contains(|c: char| c.is_ascii_lowercase())
+            })
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        assert!(used.contains(&"Tag"), "the scan finds the icons");
+        for name in used {
+            let icon = IconName::ALL
+                .iter()
+                .find(|i| format!("{i:?}") == name)
+                .unwrap_or_else(|| panic!("IconName::{name} does not exist"));
+            let path = icon.path();
+            assert!(
+                AppAssets.load(&path).unwrap().is_some(),
+                "IconName::{name} ({path}) is not bundled: add it to ExtraIcons"
+            );
         }
     }
 }

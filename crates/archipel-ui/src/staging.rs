@@ -25,8 +25,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, SharedString, Stateful,
-    Subscription, Window, div, px,
+    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, MouseButton, MouseDownEvent,
+    Pixels, Point, SharedString, Stateful, Subscription, Window, div, px,
 };
 
 use crate::armed::Armed;
@@ -40,8 +40,9 @@ use crate::keys::fixed_label;
 use crate::merge_view::MergeEdit;
 use crate::theme::{color, row_height};
 use crate::widgets::{
-    ClickIf as _, Slot as _, TextTooltip, button, check, icon_button, icon_text_button, list_row,
-    primary_button, section, steady_button, steady_icon_button,
+    ClickIf as _, Slot as _, TextTooltip, button, check, check_menu_item, context_menu,
+    icon_button, icon_text_button, list_row, popup_at, primary_button, section, steady_button,
+    steady_icon_button,
 };
 use crate::workspace::RunAction;
 
@@ -139,6 +140,9 @@ pub struct Panel {
     /// Push on a branch without upstream in a repo with several remotes:
     /// the remote to push it to, picked in the action row.
     push_choice: Option<PushChoice>,
+    /// Right-click on Push: the remotes to push the current branch to,
+    /// picked in a menu.
+    push_menu: Option<PushMenu>,
     /// The Conventional Commits helper of the commit box.
     pub(crate) conventional: Conventional,
     _subscriptions: [Subscription; 3],
@@ -212,6 +216,7 @@ impl Panel {
             ignore: None,
             force_push: Armed::default(),
             push_choice: None,
+            push_menu: None,
             conventional: Conventional::default(),
             _subscriptions: subscriptions,
         }
@@ -283,6 +288,13 @@ pub fn on_summary<V: Staging>(v: &mut V, summary: Option<&RepoSummary>, cx: &mut
             .is_some_and(|c| s.upstream.is_some() || s.head.branch() != Some(&c.branch))
         {
             panel.push_choice = None;
+        }
+        if panel
+            .push_menu
+            .as_ref()
+            .is_some_and(|m| s.head.branch() != Some(&m.choice.branch))
+        {
+            panel.push_menu = None;
         }
     }
     if v.panel().branches.is_some() {
@@ -528,15 +540,17 @@ struct PushChoice {
 impl PushChoice {
     /// The choice for `branch` among `remotes`; `None` with fewer than two
     /// remotes, where there is nothing to choose.
-    fn new(branch: String, mut remotes: Vec<RemoteInfo>) -> Option<Self> {
-        if remotes.len() < 2 {
-            return None;
-        }
+    fn new(branch: String, remotes: Vec<RemoteInfo>) -> Option<Self> {
+        (remotes.len() >= 2).then(|| Self::offered(branch, remotes))
+    }
+
+    /// `branch` offered to every remote, `origin` first.
+    fn offered(branch: String, mut remotes: Vec<RemoteInfo>) -> Self {
         if let Some(i) = remotes.iter().position(|r| r.name == "origin") {
             let origin = remotes.remove(i);
             remotes.insert(0, origin);
         }
-        Some(Self { branch, remotes })
+        Self { branch, remotes }
     }
 
     /// Pushes the branch to `remote` and tracks it from then on.
@@ -547,6 +561,50 @@ impl PushChoice {
             set_upstream: true,
             ..PushRequest::default()
         }
+    }
+}
+
+/// The menu of Push opened by a right-click: the current branch can go to
+/// any remote, not only its upstream's (a branch pushed to `origin` by
+/// mistake, to push to a fork instead).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PushMenu {
+    choice: PushChoice,
+    /// The remote of the branch's upstream, ticked: picking it is a plain
+    /// Push.
+    upstream: Option<String>,
+    position: Point<Pixels>,
+}
+
+impl PushMenu {
+    /// The menu for the branch of `summary` among `remotes`; `None` on a
+    /// detached or unborn `HEAD`, or without remote.
+    fn new(
+        summary: &RepoSummary,
+        remotes: Vec<RemoteInfo>,
+        position: Point<Pixels>,
+    ) -> Option<Self> {
+        let branch = match &summary.head {
+            HeadState::Branch(b) => b.clone(),
+            _ => return None,
+        };
+        if remotes.is_empty() {
+            return None;
+        }
+        let upstream = summary.upstream.as_ref().map(|u| {
+            let names: Vec<&str> = remotes.iter().map(|r| r.name.as_str()).collect();
+            split_remote_ref(&u.name, &names).0.to_owned()
+        });
+        Some(Self {
+            choice: PushChoice::offered(branch, remotes),
+            upstream,
+            position,
+        })
+    }
+
+    /// Whether pushing to `remote` is the plain push, to the upstream.
+    fn is_upstream(&self, remote: &str) -> bool {
+        self.upstream.as_deref() == Some(remote)
     }
 }
 
@@ -748,6 +806,88 @@ fn publish<V: Staging>(v: &mut V, branch: String, cx: &mut Context<V>) {
     ));
 }
 
+/// Right-click on Push: reads the remotes off the UI thread, then opens
+/// the menu of the remotes to push the current branch to. Without remote,
+/// the repository is published, as by Push.
+fn open_push_menu<V: Staging>(
+    v: &mut V,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let Some(summary) = v.panel().summary.clone() else {
+        return;
+    };
+    let Some(branch) = summary.head.branch().map(str::to_owned) else {
+        v.report("Push: no branch is checked out".to_owned(), cx);
+        return;
+    };
+    let remotes = v.core().repo_actions().ports().remotes.clone();
+    let path = v.repo_path().clone();
+    let task = cx.background_spawn(async move { remotes.remotes(&path) });
+    cx.spawn_in(window, async move |this, cx| {
+        let result = task.await;
+        let _ = this.update(cx, |v: &mut V, cx| match result {
+            Ok(remotes) if remotes.is_empty() => publish(v, branch, cx),
+            Ok(remotes) => {
+                v.panel().push_menu = PushMenu::new(&summary, remotes, position);
+                cx.notify();
+            }
+            Err(e) => v.report(format!("Push failed: {e}"), cx),
+        });
+    })
+    .detach();
+}
+
+/// Pushes the branch of the open push menu to `remote`: a plain Push to
+/// its upstream's remote, else pushed there and tracked from then on.
+fn push_menu_to<V: Staging>(v: &mut V, remote: &str, window: &mut Window, cx: &mut Context<V>) {
+    let Some(menu) = v.panel().push_menu.take() else {
+        return;
+    };
+    if menu.is_upstream(remote) {
+        push(v, window, cx);
+        return;
+    }
+    v.panel().push_choice = Some(menu.choice);
+    push_to(v, remote, cx);
+}
+
+/// The open push menu: the remotes, `origin` first, the upstream's one
+/// ticked, each with its URL as tooltip.
+fn render_push_menu<V: Staging>(v: &mut V, cx: &mut Context<V>) -> Option<AnyElement> {
+    let menu = v.panel().push_menu.clone()?;
+    let mut list = context_menu(cx)
+        .on_mouse_down_out(cx.listener(|v: &mut V, _, _, cx| {
+            v.panel().push_menu = None;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .px_3()
+                .py_1()
+                .text_color(color(cx, T::FgMuted))
+                .child(format!("Push {} to", menu.choice.branch)),
+        );
+    for (i, remote) in menu.choice.remotes.iter().enumerate() {
+        let name = remote.name.clone();
+        let url = [remote.effective_push_url().to_owned()];
+        list = list.child(
+            check_menu_item(
+                ("st-push-menu", i),
+                name.clone(),
+                menu.is_upstream(&name),
+                cx,
+            )
+            .tooltip(move |_, cx| TextTooltip::view(&url, cx))
+            .on_click(cx.listener(move |v: &mut V, _, window, cx| {
+                push_menu_to(v, &name, window, cx);
+            })),
+        );
+    }
+    Some(popup_at(menu.position, list).into_any_element())
+}
+
 /// Pushes the branch of the pending choice to `remote`.
 fn push_to<V: Staging>(v: &mut V, remote: &str, cx: &mut Context<V>) {
     let Some(choice) = v.panel().push_choice.take() else {
@@ -917,7 +1057,14 @@ fn push_button<V: Staging>(v: &mut V, cx: &mut Context<V>) -> Stateful<Div> {
         let muted = color(cx, T::FgMuted);
         steady_icon_button("st-push", PUSH_ICON, muted, PUSH, &[FORCE_PUSH], cx)
     };
-    small(label).on_click(cx.listener(|v: &mut V, _, window, cx| push(v, window, cx)))
+    small(label)
+        .on_click(cx.listener(|v: &mut V, _, window, cx| push(v, window, cx)))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|v: &mut V, e: &MouseDownEvent, window, cx| {
+                open_push_menu(v, e.position, window, cx);
+            }),
+        )
 }
 
 /// The pull request button: the open one of the branch (to review or
@@ -998,7 +1145,13 @@ pub fn render_actions<V: Staging>(
             "Fetch",
             network,
             cx,
-            |a, p, op| a.fetch(p, &FetchRequest::default(), op, op.cancel()),
+            |a, p, op| {
+                let request = FetchRequest {
+                    remote: None,
+                    prune: true,
+                };
+                a.fetch(p, &request, op, op.cancel())
+            },
         ))
         .child(job(
             "st-pull",
@@ -1033,6 +1186,7 @@ pub fn render_actions<V: Staging>(
         // progress, then the remotes to push to.
         .children(render_in_progress(v, cx))
         .children(render_push_choice(v, cx))
+        .children(render_push_menu(v, cx))
         .into_any_element()
 }
 
@@ -1584,6 +1738,47 @@ mod tests {
             has_submodules: false,
             computed_at: Timestamp(0),
         }
+    }
+
+    #[test]
+    fn the_push_menu_offers_every_remote_and_ticks_the_upstream_one() {
+        let remote = |name: &str| RemoteInfo {
+            name: name.into(),
+            url: format!("https://example.com/{name}.git"),
+            push_url: None,
+        };
+        let remotes = || vec![remote("fork"), remote("origin")];
+        let at = Point::default();
+        let tracked = summary(HeadState::Branch("feat".into()), 1, 0, false);
+        let menu = PushMenu::new(&tracked, remotes(), at).unwrap();
+        let names: Vec<&str> = menu
+            .choice
+            .remotes
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(names, ["origin", "fork"]);
+        assert!(menu.is_upstream("origin"));
+        assert!(!menu.is_upstream("fork"));
+        // Another remote is pushed to and tracked from then on.
+        let request = menu.choice.request("fork");
+        assert_eq!(request.remote.as_deref(), Some("fork"));
+        assert_eq!(request.refspec.as_deref(), Some("feat"));
+        assert!(request.set_upstream);
+        // A single remote is offered too, unlike the push choice.
+        assert!(PushMenu::new(&tracked, vec![remote("origin")], at).is_some());
+        let mut untracked = tracked.clone();
+        untracked.upstream = None;
+        let menu = PushMenu::new(&untracked, remotes(), at).unwrap();
+        assert!(!menu.is_upstream("origin") && !menu.is_upstream("fork"));
+        assert_eq!(PushMenu::new(&tracked, Vec::new(), at), None);
+        let detached = summary(
+            HeadState::Detached(Oid::from_hex(&"a".repeat(40)).unwrap()),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(PushMenu::new(&detached, remotes(), at), None);
     }
 
     #[test]

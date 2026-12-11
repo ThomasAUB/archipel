@@ -112,9 +112,12 @@ impl App {
     }
 
     /// Watches the operations of the open project's repos: one that leaves
-    /// conflicts where there were none opens what resolves them.
+    /// conflicts where there were none opens what resolves them. A forge
+    /// read or write cannot: no worktree scan follows it (a status read of
+    /// each repo every few minutes, a CI poll every 20 s).
     pub(super) fn on_op_event(&self, event: &OpEvent) {
         if !matches!(event.class, OpClass::Write | OpClass::Network)
+            || event.forge_only
             || event.label.starts_with(MERGE_TOOL_OP)
         {
             return;

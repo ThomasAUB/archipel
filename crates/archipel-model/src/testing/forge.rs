@@ -91,6 +91,8 @@ struct ForgeState {
     /// Repo paths whose pull request reads alone fail.
     failing_pull_requests: HashMap<String, ForgeError>,
     reads: usize,
+    /// Status reads served, by repo path.
+    reads_by: HashMap<String, usize>,
 }
 
 /// An in-memory forge serving every host it was told about.
@@ -275,6 +277,13 @@ impl FakeForge {
         lock(&self.state).reads
     }
 
+    /// Number of status reads served for the repo at `path`, unlike
+    /// [`Self::reads`] blind to the other repos' reads.
+    #[must_use]
+    pub fn reads_of(&self, path: &str) -> usize {
+        lock(&self.state).reads_by.get(path).copied().unwrap_or(0)
+    }
+
     fn check(&self, repo: &ForgeRepo) -> Result<(), ForgeError> {
         match lock(&self.state).failing.get(&repo.path) {
             Some(e) => Err(e.clone()),
@@ -290,7 +299,11 @@ impl PullRequestReader for FakeForge {
         branch: &str,
     ) -> Result<Option<PullRequestStatus>, ForgeError> {
         self.check(repo)?;
-        lock(&self.state).reads += 1;
+        {
+            let mut state = lock(&self.state);
+            state.reads += 1;
+            *state.reads_by.entry(repo.path.clone()).or_default() += 1;
+        }
         let mut held = lock(&self.held);
         if let Some(n) = held.get_mut(&repo.path) {
             *n += 1;

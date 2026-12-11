@@ -90,6 +90,7 @@ pub(super) enum Overlay {
     RemoveWorktree(Entity<crate::worktree_dialog::RemoveWorktreeDialog>),
     NewSet(Entity<crate::worktree_set_dialog::NewSetDialog>),
     FinishSet(Entity<crate::worktree_set_dialog::FinishSetDialog>),
+    About(Entity<crate::about::About>),
 }
 
 /// A dialog centered over the window.
@@ -120,6 +121,7 @@ impl Workspace {
                 Overlay::RemoveWorktree(d) => centered(d.clone().into_any_element()),
                 Overlay::NewSet(d) => centered(d.clone().into_any_element()),
                 Overlay::FinishSet(d) => centered(d.clone().into_any_element()),
+                Overlay::About(d) => centered(d.clone().into_any_element()),
             };
             // A click outside the overlay (which occludes its own area)
             // dismisses it, without reaching what lies underneath.

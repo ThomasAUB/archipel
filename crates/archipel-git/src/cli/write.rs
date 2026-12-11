@@ -742,7 +742,7 @@ impl RemoteOps for GitCli {
         let cmd = Cmd::new(
             repo.as_path(),
             CmdKind::Network,
-            &["fetch", "--all", "--no-auto-maintenance"],
+            &["fetch", "--all", "--prune", "--no-auto-maintenance"],
         )
         .cancel(cancel);
         let out = self.runner.run(cmd)?;

@@ -24,6 +24,7 @@
 // and panics stay visible during development.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod about;
 mod armed;
 mod branches_panel;
 mod ci_tooltip;
