@@ -51,6 +51,7 @@ too; prefer the names of this document in prose and in new code.
 │ myproject              │
 ├────────────────────────┤
 │ REPOSITORIES           │  <- Repo List
+│ [Search repos…]        │  <- Repo Search
 │ v libs (2)             │  <- Category Header
 │     * libfoo      +2   │  <- Sidebar Repo Row
 │     o libbar           │
@@ -66,6 +67,7 @@ too; prefer the names of this document in prose and in new code.
 | ---- | ---------- |
 | **Project Header** | Current project name and icon; click opens the Project Switcher. Shows "No project" when none is open. |
 | **Repo List** | The project's repositories, grouped by category when the project has categories (flat list otherwise). |
+| **Repo Search** | Narrows the Repo List to the repos whose name holds the text (case ignored); groups without a match are left out, the others show their matches even when collapsed. Enter opens the first repo listed, Esc clears the search. ([sidebar.rs](../crates/archipel-ui/src/workspace/sidebar.rs)) |
 | **Category Header** | Collapsible group title with its repo count. Right-click opens the **Category Menu** (rename, remove). |
 | **Sidebar Repo Row** | One repo: **Status Dot** (clean / dirty / …) and **Sync Badge** (`↑ahead ↓behind`). |
 | **Add repos… / New… / Clone…** | Add local repos (pick a repo or a folder to scan), create one in a local folder (the **New Repository** dialog: folder, first branch, "Commit the files already in the folder"; the new repo joins the Repo List selected), or open the Forge Panel's **Clone** tab. ([new_repo_dialog.rs](../crates/archipel-ui/src/new_repo_dialog.rs)) |
