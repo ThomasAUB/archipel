@@ -239,6 +239,10 @@ pub struct RepoView {
     name_input: Entity<InputState>,
     name_form: Option<NameForm>,
     _name_sub: Subscription,
+    /// The refs panel's search: only the branches, tags, worktrees and
+    /// submodules whose name holds it are listed.
+    ref_filter: Entity<InputState>,
+    _ref_filter_sub: Subscription,
     /// Open right-click menu and where it was opened.
     menu: Option<(MenuTarget, Point<Pixels>)>,
     /// The submenu of the right-click menu shown, by row.
@@ -320,6 +324,7 @@ impl RepoView {
                 }
             },
         );
+        let (ref_filter, ref_filter_sub) = Self::new_ref_filter(window, cx);
         let mut view = Self {
             core,
             path,
@@ -350,6 +355,8 @@ impl RepoView {
             name_input,
             name_form: None,
             _name_sub: name_sub,
+            ref_filter,
+            _ref_filter_sub: ref_filter_sub,
             menu: None,
             menu_open_group: None,
             menu_sub_hovered: false,
