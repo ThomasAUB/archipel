@@ -124,6 +124,27 @@ pub fn passes_category_filter(active: &[String], keys: &[String], category: Opti
     effective.peek().is_none() || effective.any(|a| *a == key)
 }
 
+#[must_use]
+/// The groups of the sidebar narrowed to the repos whose name holds
+/// `filter` (case ignored): groups without a match go, the others open so
+/// that every match shows. An empty filter keeps them all.
+pub fn filter_groups(groups: Vec<RepoGroup>, filter: &str) -> Vec<RepoGroup> {
+    let filter = filter.trim().to_lowercase();
+    if filter.is_empty() {
+        return groups;
+    }
+    groups
+        .into_iter()
+        .filter_map(|mut group| {
+            group
+                .rows
+                .retain(|r| r.name.to_lowercase().contains(&filter));
+            group.collapsed = false;
+            (!group.rows.is_empty()).then_some(group)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -152,6 +173,29 @@ mod tests {
             linked_worktrees: 0,
             context_only: false,
         }
+    }
+
+    #[test]
+    fn the_search_keeps_matching_repos_and_opens_their_groups() {
+        let groups = grouped(
+            &[
+                ("juce", Some("libs")),
+                ("JuceArturiaLib", Some("libs")),
+                ("glm", Some("libs")),
+                ("minifreak_app", None),
+            ],
+            &["libs"],
+        );
+        let all = filter_groups(groups.clone(), "  ");
+        assert_eq!(all.len(), groups.len());
+        let found = filter_groups(groups.clone(), "JUCE");
+        assert_eq!(found.len(), 1);
+        assert_eq!(names(&found[0]), ["juce", "JuceArturiaLib"]);
+        assert!(!found[0].collapsed, "a match in a collapsed group shows");
+        let found = filter_groups(groups.clone(), "freak");
+        assert_eq!(found.len(), 1);
+        assert_eq!(names(&found[0]), ["minifreak_app"]);
+        assert!(filter_groups(groups, "nothing").is_empty());
     }
 
     fn names(group: &RepoGroup) -> Vec<&str> {

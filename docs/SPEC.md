@@ -57,7 +57,7 @@ An `archipel.toml` written on any OS opens unchanged on Windows, Linux and macOS
 **Repo categories — P1**
 
 - Any repo can be given a category (a free-form name: "apps", "libs", "plugins", …), individually or in batch, from the repo context menu or the action palette; picking an existing category or typing a new one, or clearing it.
-- The sidebar groups repos by category under collapsible headers (name + repo count), categories sorted by name, repos keeping project order inside each group; repos without a category come last under "Uncategorized". With no category at all, the sidebar stays a flat list.
+- The sidebar groups repos by category under collapsible headers (name + repo count), categories sorted by name, repos keeping project order inside each group; repos without a category come last under "Uncategorized". With no category at all, the sidebar stays a flat list. A search field above the list narrows it to the repos whose name holds the text (case ignored), showing matches even in collapsed groups; Enter opens the first one, Esc clears it.
 - A category header's context menu renames the category (on every repo using it; an existing name merges into that category) or removes it (its repos become uncategorized, they stay in the project). A category exists only while a repo uses it.
 - Categories describe the project, so they are stored on each repo entry of the project definition (`category = "libs"` in `archipel.toml`) and shared with the team. Which groups are collapsed is personal (user data dir).
 
