@@ -206,7 +206,7 @@ Shown as the Open Diff (Repo View) and as the Quick Edit Diff (Dashboard).
 
 | Name | What it is |
 | ---- | ---------- |
-| **Diff Header** | File name, side (**Staged** / **Unstaged**), and **Edit** on a working-copy diff. |
+| **Diff Header** | File name, side (**Staged** / **Unstaged**), the **Layout Chips** (**Hunk**: the changes only; **Inline**: the whole file, changes inline; **Split**: old version left, new right), Wrap, and **Edit** on a working-copy diff. (`render_open`, `layout_chips`) |
 | **Hunk Buttons** | Stage / Unstage / Discard on each hunk of a working-copy diff. |
 | **Line Selection** | Changed lines picked with click, Ctrl+click, Shift+click; a **Selection Bar** offers Stage / Unstage / Discard lines and Clear. |
 | **Line Buttons** | At the start of a working-copy line's gutter, shown while the mouse is over the row: ↶ Discard (click twice, lit while armed) and + Stage on an unstaged diff, − Unstage on a staged one; each acts on that line alone. (`line_actions`) |
