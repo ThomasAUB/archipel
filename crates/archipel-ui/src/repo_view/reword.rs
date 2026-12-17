@@ -1,14 +1,16 @@
 //! Rewording a commit from the details pane: a double-click on its message
-//! turns it into an editor; Save gives the commit the new message and
-//! rewrites the commits after it on top, unchanged.
+//! turns it into an editor, a summary and a description as in the commit
+//! box; Save gives the commit the new message and rewrites the commits
+//! after it on top, unchanged.
 
 use archipel_model::Oid;
 use archipel_theme::ColorToken as T;
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, KeyDownEvent, Window, div};
+use gpui_kit::{AnyElement, Context, Entity, KeyDownEvent, Subscription, Window, div};
 
 use crate::keys::fixed_label;
+use crate::staging::{join_message, split_message};
 use crate::theme::color;
 use crate::widgets::{SHORT_OID, button, primary_button};
 
@@ -18,7 +20,11 @@ use super::RepoView;
 pub(super) struct RewordEdit {
     oid: Oid,
     original: String,
-    message: Entity<TextareaState>,
+    /// The summary line: Enter saves, Shift+Enter goes to the description.
+    subject: Entity<InputState>,
+    /// The rest of the message: Ctrl+Enter saves.
+    body: Entity<TextareaState>,
+    _subject_sub: Subscription,
 }
 
 impl RewordEdit {
@@ -50,17 +56,41 @@ impl RepoView {
                 None => return,
             },
         };
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 14)
-                .placeholder("Commit message")
-                .default_value(original.clone())
+        let (summary, description) = split_message(&original);
+        let subject = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("Summary ({} to save)", fixed_label("enter")))
+                .default_value(summary)
         });
-        input.update(cx, |i, cx| i.focus(window, cx));
+        let body = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 12)
+                .placeholder(format!(
+                    "Description, optional ({} to save)",
+                    fixed_label("ctrl-enter")
+                ))
+                .default_value(description)
+        });
+        let subject_sub = cx.subscribe_in(
+            &subject,
+            window,
+            |v: &mut Self, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: true, .. } => {
+                    if let Some(edit) = &v.reword {
+                        edit.body.update(cx, |b, cx| b.focus(window, cx));
+                    }
+                }
+                InputEvent::PressEnter { .. } => v.submit_reword(window, cx),
+                _ => {}
+            },
+        );
+        subject.update(cx, |i, cx| i.focus(window, cx));
         self.reword = Some(RewordEdit {
             oid,
             original,
-            message: input,
+            subject,
+            body,
+            _subject_sub: subject_sub,
         });
         cx.notify();
     }
@@ -75,9 +105,9 @@ impl RepoView {
         let Some(edit) = self.reword.as_ref() else {
             return;
         };
-        let message = edit.message.read(cx).value().to_string();
-        if message.trim().is_empty() {
-            self.status = Some("Write a message for the commit".into());
+        let message = join_message(&edit.subject.read(cx).value(), &edit.body.read(cx).value());
+        if edit.subject.read(cx).value().trim().is_empty() {
+            self.status = Some("Write a summary for the commit".into());
             cx.notify();
             return;
         }
@@ -94,7 +124,8 @@ impl RepoView {
         );
     }
 
-    /// The message editor of the details pane: the message, Save / Cancel.
+    /// The message editor of the details pane: the summary, the
+    /// description, Save / Cancel.
     pub(super) fn render_reword(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let edit = self.reword.as_ref()?;
         Some(
@@ -113,14 +144,16 @@ impl RepoView {
                         v.submit_reword(window, cx);
                     }
                 }))
-                .child(Textarea::new(&edit.message))
+                .child(Input::new(&edit.subject))
+                .child(Textarea::new(&edit.body))
                 .child(
                     div()
                         .text_xs()
                         .text_color(color(cx, T::FgMuted))
                         .child(format!(
                             "The commits after it are rewritten on top, unchanged; pushed commits \
-                     then need a force push. {} saves, Esc cancels.",
+                     then need a force push. {} or {} saves, Esc cancels.",
+                            fixed_label("enter"),
                             fixed_label("ctrl-enter")
                         )),
                 )
@@ -148,6 +181,21 @@ impl RepoView {
 #[cfg(test)]
 mod tests {
     use super::changed;
+    use crate::staging::{join_message, split_message};
+
+    #[test]
+    fn a_message_split_into_summary_and_description_is_unchanged() {
+        for message in ["title\n", "title\n\nbody\n\n- a\n- b\n", "title\nbody\n"] {
+            let (subject, body) = split_message(message);
+            let joined = join_message(&subject, &body);
+            // A body glued to its title gets the blank line Git expects.
+            if message == "title\nbody\n" {
+                assert_eq!(joined, "title\n\nbody");
+            } else {
+                assert!(!changed(message, &joined), "{message:?} became {joined:?}");
+            }
+        }
+    }
 
     #[test]
     fn only_a_real_edit_counts_as_a_change() {

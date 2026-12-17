@@ -255,7 +255,7 @@ impl Panel {
 
 /// A commit message of `subject` and `body`: the body after a blank line,
 /// none when it is empty.
-fn join_message(subject: &str, body: &str) -> String {
+pub(crate) fn join_message(subject: &str, body: &str) -> String {
     let subject = subject.trim();
     let body = body.trim_end().trim_start_matches(['\n', '\r']);
     if body.trim().is_empty() {
@@ -267,7 +267,7 @@ fn join_message(subject: &str, body: &str) -> String {
 
 /// A commit message split into its subject (the first line) and its body
 /// (the lines after it, without the blank ones it starts with).
-fn split_message(message: &str) -> (String, String) {
+pub(crate) fn split_message(message: &str) -> (String, String) {
     let (subject, rest) = message.split_once('\n').unwrap_or((message, ""));
     (
         subject.trim_end().to_owned(),
