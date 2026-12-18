@@ -421,6 +421,13 @@ impl Workspace {
                 ))
             })
             .child(item(
+                "menu-category-group",
+                "Set category from GitLab group".into(),
+                None,
+                Command::CategorizeByGroup(targets.clone()),
+                cx,
+            ))
+            .child(item(
                 "menu-fetch",
                 format!("Fetch{plural}"),
                 None,

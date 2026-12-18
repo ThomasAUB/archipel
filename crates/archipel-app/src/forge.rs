@@ -68,6 +68,15 @@ impl RemoteLocation {
             path,
         })
     }
+
+    /// The group the repository is in: its path without the repository's
+    /// own name (`sw/libs` for `sw/libs/juce`, a GitLab group and its
+    /// subgroups; the owner on GitHub).
+    #[must_use]
+    pub fn group(&self) -> Option<String> {
+        let (_, group) = self.path.split_last()?;
+        (!group.is_empty()).then(|| group.join("/"))
+    }
 }
 
 /// Links into a forge web UI for one repository.
@@ -255,6 +264,28 @@ impl ForgeRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_group_is_the_path_without_the_repository() {
+        let group = |url: &str| RemoteLocation::parse(url).and_then(|l| l.group());
+        assert_eq!(
+            group("git@gitlab.example.com:sw/libs/juce.git").as_deref(),
+            Some("sw/libs")
+        );
+        assert_eq!(
+            group("https://gitlab.example.com/sw/libs/audio/dsp.git").as_deref(),
+            Some("sw/libs/audio")
+        );
+        assert_eq!(
+            group("ssh://git@gitlab.example.com:2222/tools/archipel").as_deref(),
+            Some("tools")
+        );
+        assert_eq!(
+            group("https://github.com/owner/repo.git").as_deref(),
+            Some("owner")
+        );
+        assert_eq!(group("../local.git"), None);
+    }
 
     #[test]
     fn parses_remote_url_shapes() {

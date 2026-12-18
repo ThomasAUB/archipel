@@ -234,6 +234,57 @@ fn a_repo_tab_scopes_batch_actions_to_its_repo() {
 }
 
 #[test]
+fn categories_can_come_from_the_gitlab_groups_of_the_remotes() {
+    let e = env(&[]);
+    open_fresh(&e);
+    let ids: Vec<_> = e.repos.iter().map(RepoPath::id).collect();
+    let remote = |url: &str| archipel_model::ports::RemoteInfo {
+        name: "origin".into(),
+        url: url.into(),
+        push_url: None,
+    };
+    e.git.with_repo(&e.repos[0], |r| {
+        r.remotes = vec![remote("git@gitlab.example.com:sw/libs/r0.git")];
+    });
+    e.git.with_repo(&e.repos[1], |r| {
+        r.remotes = vec![remote("https://gitlab.example.com/sw/apps/r1.git")];
+    });
+    // r2 has no remote: its category stays.
+    e.git.with_repo(&e.repos[2], |r| r.remotes.clear());
+    e.app
+        .dispatch(Command::SetCategory(vec![ids[2]], Some("mine".into())))
+        .unwrap();
+    // Every repo of the project.
+    e.app
+        .dispatch(Command::CategorizeByGroup(Vec::new()))
+        .unwrap();
+    let category = |i: usize| {
+        e.app
+            .project()
+            .and_then(|(_, p)| p.repos.into_iter().find(|r| r.path.id() == ids[i]))
+            .and_then(|r| r.category)
+    };
+    wait_until("categories from the groups", || {
+        category(0).as_deref() == Some("sw/libs")
+    });
+    wait_until("r1's group", || category(1).as_deref() == Some("sw/apps"));
+    assert_eq!(category(2).as_deref(), Some("mine"));
+
+    // The selected repos only.
+    e.git.with_repo(&e.repos[0], |r| {
+        r.remotes = vec![remote("git@gitlab.example.com:tools/r0.git")];
+    });
+    e.git.with_repo(&e.repos[1], |r| {
+        r.remotes = vec![remote("git@gitlab.example.com:tools/r1.git")];
+    });
+    e.app
+        .dispatch(Command::CategorizeByGroup(vec![ids[1]]))
+        .unwrap();
+    wait_until("r1 moved", || category(1).as_deref() == Some("tools"));
+    assert_eq!(category(0).as_deref(), Some("sw/libs"));
+}
+
+#[test]
 fn categories_group_the_sidebar_and_are_saved_in_the_project() {
     let e = env(&[]);
     open_fresh(&e);
