@@ -28,6 +28,7 @@ use archipel_ops::OpEventKind;
 use archipel_theme::ColorToken as T;
 use gpui_kit::component::Colorize as _;
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Entity, FocusHandle, KeyDownEvent, Pixels, Point, ScrollHandle,
@@ -126,6 +127,9 @@ pub struct Workspace {
     scan: Option<(usize, bool)>,
     /// Scroll position of the sidebar's repo list.
     sidebar_scroll: ScrollHandle,
+    /// The sidebar's search: only the repos whose name holds it are listed.
+    repo_filter: Entity<InputState>,
+    _repo_filter_sub: Subscription,
     /// Repo the sidebar scrolls to on its next paint (just cloned).
     reveal: Option<RepoId>,
     /// Submodule being opened from the tree (adding it to the project
@@ -174,6 +178,7 @@ impl Workspace {
                 }
             },
         );
+        let (repo_filter, repo_filter_sub) = Self::new_repo_filter(window, cx);
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 crate::windows::activated(cx, window.window_handle());
@@ -199,6 +204,8 @@ impl Workspace {
             _activation: activation,
             scan: None,
             sidebar_scroll: ScrollHandle::new(),
+            repo_filter,
+            _repo_filter_sub: repo_filter_sub,
             reveal: None,
             opening: None,
             title: String::new(),

@@ -239,6 +239,10 @@ pub struct RepoView {
     name_input: Entity<InputState>,
     name_form: Option<NameForm>,
     _name_sub: Subscription,
+    /// The refs panel's search: only the branches, tags, worktrees and
+    /// submodules whose name holds it are listed.
+    ref_filter: Entity<InputState>,
+    _ref_filter_sub: Subscription,
     /// Open right-click menu and where it was opened.
     menu: Option<(MenuTarget, Point<Pixels>)>,
     /// The submenu of the right-click menu shown, by row.
@@ -320,6 +324,7 @@ impl RepoView {
                 }
             },
         );
+        let (ref_filter, ref_filter_sub) = Self::new_ref_filter(window, cx);
         let mut view = Self {
             core,
             path,
@@ -350,6 +355,8 @@ impl RepoView {
             name_input,
             name_form: None,
             _name_sub: name_sub,
+            ref_filter,
+            _ref_filter_sub: ref_filter_sub,
             menu: None,
             menu_open_group: None,
             menu_sub_hovered: false,
@@ -477,19 +484,14 @@ impl RepoView {
         u32::from(!self.changes.is_empty())
     }
 
-    /// The repo actions, then the repo name, the CI of the current branch
-    /// and the badges, above the panes so they stay put whatever is
-    /// selected. The actions lead from the left edge and the name and
-    /// badges (of any width, some only sometimes) come after them, so each
-    /// button is at the same place in every repo tab.
-    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let actions = self.render_repo_actions(cx);
+    /// The top of the details pane: the Files button, beside the file tree
+    /// it shows there in place of the details.
+    fn render_details_top(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .flex_none()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .px_3()
+            .justify_end()
+            .px_2()
             .py_1()
             .border_b_1()
             .border_color(color(cx, T::BorderSubtle))
@@ -511,6 +513,24 @@ impl RepoView {
                 .tooltip(|_, cx| TextTooltip::view(&["Browse the repository's files".into()], cx))
                 .on_click(cx.listener(|v, _, window, cx| v.toggle_browser(window, cx))),
             )
+    }
+
+    /// The repo actions, then the repo name, the CI of the current branch
+    /// and the badges, above the panes so they stay put whatever is
+    /// selected. The actions lead from the left edge and the name and
+    /// badges (of any width, some only sometimes) come after them, so each
+    /// button is at the same place in every repo tab.
+    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let actions = self.render_repo_actions(cx);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(color(cx, T::BorderSubtle))
             .child(actions)
             .child(
                 staging::small(icon_text_button("r-release", IconName::Tag, "Release", cx))
@@ -826,6 +846,7 @@ impl Render for RepoView {
                     .bg(staging_surface(cx))
                     .flex()
                     .flex_col()
+                    .child(self.render_details_top(cx))
                     .child(details),
             );
         let confirm = self.render_confirm(cx);

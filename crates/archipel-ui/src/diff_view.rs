@@ -9,9 +9,10 @@
 //! unstaged diff names the file's line ending, with a button converting
 //! it to the other (LF ↔ CRLF). Lines are syntax highlighted after the
 //! file's extension (see [`crate::syntax`]). A one-file diff of an image
-//! shows the images instead (see [`crate::image_view::compare`]). **Full
-//! file** shows the whole file, the unchanged lines around the hunks too
-//! (see [`full`]).
+//! shows the images instead (see [`crate::image_view::compare`]). The
+//! header's chips lay the lines out: **Hunk**, the changes only;
+//! **Inline**, the whole file, the unchanged lines around the hunks too
+//! (see [`full`]); **Split**, the old side left of the new (see [`split`]).
 //!
 //! Text is selected with the mouse (drag, double-click a word, triple-click
 //! a line, Shift+click extends) and copied with Ctrl+C or the right-click
@@ -24,7 +25,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use archipel_model::Oid;
 use archipel_model::changes::{ChangeKind, FileChange};
@@ -53,15 +54,17 @@ use crate::staging::{Staging, arm_discard};
 use crate::syntax::{self, LineHighlighter, Spans};
 use crate::theme::{code_row_height, color, mono_font};
 use crate::widgets::{
-    button, context_menu, icon_button, menu_item, popup_at, scroll_list, steady_button,
-    steady_label, unmodified,
+    TextTooltip, button, chip, context_menu, icon_button, menu_item, popup_at, scroll_list,
+    steady_button, steady_label, unmodified,
 };
 
 mod find;
 mod full;
 mod select;
+mod split;
 
 use select::{Caret, TextSelection};
+use split::{Half, Split, SplitRow};
 
 /// Rows kept above the line double-clicked to edit, when its diff shows
 /// again.
@@ -160,6 +163,8 @@ pub(crate) struct DiffDoc {
     colors: Mutex<HashMap<Block, Option<HunkColors>>>,
     /// The matches of the find bar's query (see [`find`]).
     found: Mutex<find::Found>,
+    /// The rows side by side, once shown split (see [`split`]).
+    split: OnceLock<Split>,
 }
 
 /// The syntax colors of one hunk, as far as its lines were highlighted.
@@ -355,11 +360,17 @@ impl DiffDoc {
             menu: Mutex::default(),
             colors: Mutex::default(),
             found: Mutex::default(),
+            split: OnceLock::new(),
         };
         doc.widest = (0..doc.rows.len())
             .max_by_key(|&row| text_columns(doc.row_text(row)))
             .unwrap_or(0);
         doc
+    }
+
+    /// The rows side by side, paired once.
+    fn split(&self) -> &Split {
+        self.split.get_or_init(|| Split::of(self))
     }
 
     /// This diff, of the commits `revs`.
@@ -590,16 +601,23 @@ fn text_columns(text: &str) -> usize {
 /// lines can be selected; with `scroll`, the list can be scrolled from
 /// outside. Lines longer than the view scroll horizontally (the list is as
 /// wide as its longest line), or with `wrap` wrap at its width, each row as
-/// tall as its line.
+/// tall as its line. With `split`, the old side shows on the left and the
+/// new one on the right (see [`split`]): each side gives way to the other,
+/// cutting long lines unless they wrap.
 pub(crate) fn diff_list<V: Staging>(
     id: SharedString,
     doc: Arc<DiffDoc>,
     side: Option<DiffSide>,
     scroll: Option<&UniformListScrollHandle>,
     wrap: bool,
+    split: bool,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    let count = doc.rows.len();
+    let count = if split {
+        doc.split().rows.len()
+    } else {
+        doc.rows.len()
+    };
     let scroll_id = SharedString::from(format!("{id}-scroll"));
     let rows_doc = doc.clone();
     let widest = doc.widest;
@@ -608,30 +626,28 @@ pub(crate) fn diff_list<V: Staging>(
         Rows::Wrapped(Box::new(move |i, _window, cx| {
             view.update(cx, |this, cx| {
                 let armed = this.panel().armed().map(str::to_owned);
-                doc.rows.get(i).map_or_else(
-                    || div().into_any_element(),
-                    |&row| render_diff_row(&doc, i, row, side, armed.as_deref(), true, cx),
-                )
+                render_item(&doc, i, split, side, armed.as_deref(), true, cx)
+                    .unwrap_or_else(|| div().into_any_element())
             })
         }))
     } else {
-        Rows::Uniform(Box::new(
-            uniform_list(
-                id,
-                count,
-                cx.processor(move |this: &mut V, range: Range<usize>, _window, cx| {
-                    let armed = this.panel().armed().map(str::to_owned);
-                    range
-                        .filter_map(|i| doc.rows.get(i).map(|&row| (i, row)))
-                        .map(|(i, row)| {
-                            render_diff_row(&doc, i, row, side, armed.as_deref(), false, cx)
-                        })
-                        .collect()
-                }),
-            )
-            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-            .with_width_from_item(Some(widest)),
-        ))
+        let list = uniform_list(
+            id,
+            count,
+            cx.processor(move |this: &mut V, range: Range<usize>, _window, cx| {
+                let armed = this.panel().armed().map(str::to_owned);
+                range
+                    .filter_map(|i| render_item(&doc, i, split, side, armed.as_deref(), false, cx))
+                    .collect()
+            }),
+        );
+        // Split, each side cuts its lines: the list keeps the view's width.
+        Rows::Uniform(Box::new(if split {
+            list
+        } else {
+            list.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .with_width_from_item(Some(widest))
+        }))
     };
     SelectableList {
         scroll_id,
@@ -639,8 +655,67 @@ pub(crate) fn diff_list<V: Staging>(
         scroll: scroll.cloned(),
         doc: rows_doc,
         view: cx.entity_id(),
+        split,
     }
     .into_any_element()
+}
+
+/// Item `i` of a diff's list: the doc's row `i`, or with `split` its split
+/// row `i`; `None` past the end.
+fn render_item<V: Staging>(
+    doc: &Arc<DiffDoc>,
+    i: usize,
+    split: bool,
+    side: Option<DiffSide>,
+    armed: Option<&str>,
+    wrap: bool,
+    cx: &mut Context<V>,
+) -> Option<AnyElement> {
+    if !split {
+        let row = *doc.rows.get(i)?;
+        return Some(render_diff_row(doc, i, row, side, armed, wrap, None, cx));
+    }
+    match *doc.split().rows.get(i)? {
+        SplitRow::Across(r) => Some(render_diff_row(
+            doc,
+            r,
+            doc.rows[r],
+            side,
+            armed,
+            wrap,
+            None,
+            cx,
+        )),
+        SplitRow::Pair(old, new) => {
+            let mut half = |row: Option<usize>, half: Half| {
+                let cell = div().flex_1().min_w_0().overflow_hidden();
+                match row {
+                    Some(r) => cell.child(render_diff_row(
+                        doc,
+                        r,
+                        doc.rows[r],
+                        side,
+                        armed,
+                        wrap,
+                        Some(half),
+                        cx,
+                    )),
+                    // No line on this side: a blank, in the gutter's color.
+                    None => cell.min_h(code_row_height(cx)).bg(color(cx, T::BgPanel)),
+                }
+            };
+            let (left, right) = (half(old, Half::Old), half(new, Half::New));
+            Some(
+                div()
+                    .w_full()
+                    .flex()
+                    .when(!wrap, |row| row.h(code_row_height(cx)))
+                    .child(left.border_r_1().border_color(color(cx, T::Border)))
+                    .child(right)
+                    .into_any_element(),
+            )
+        }
+    }
 }
 
 /// Renders the row at an index of a wrapped diff.
@@ -672,11 +747,23 @@ struct SelectableList {
     doc: Arc<DiffDoc>,
     /// The view drawing the list, redrawn as the selection changes.
     view: EntityId,
+    /// The list shows the split rows (see [`split`]), not the doc's.
+    split: bool,
 }
 
 impl RenderOnce for SelectableList {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (doc, view) = (self.doc, self.view);
+        let (doc, view, split) = (self.doc, self.view, self.split);
+        // The doc's rows are scrolled to by their index: split, by the
+        // split row showing them.
+        let scroll_to = doc
+            .take_scroll_to()
+            .map(|row| if split { doc.split().row_of(row) } else { row });
+        let items = if split {
+            doc.split().rows.len()
+        } else {
+            doc.rows.len()
+        };
         let (body, scroller) = match self.rows {
             Rows::Uniform(list) => {
                 let handle = self.scroll.unwrap_or_else(|| {
@@ -689,7 +776,7 @@ impl RenderOnce for SelectableList {
                         .read(cx)
                         .clone()
                 });
-                if let Some(row) = doc.take_scroll_to() {
+                if let Some(row) = scroll_to {
                     handle.scroll_to_item(row, ScrollStrategy::Top);
                 }
                 let body = scroll_list(self.scroll_id, *list)
@@ -699,8 +786,8 @@ impl RenderOnce for SelectableList {
                 (body, Scroller::Uniform(handle))
             }
             Rows::Wrapped(render) => {
-                let state = wrapped_state(&self.scroll_id, &doc, window, cx);
-                if let Some(row) = doc.take_scroll_to() {
+                let state = wrapped_state(&self.scroll_id, &doc, items, window, cx);
+                if let Some(row) = scroll_to {
                     state.scroll_to(ListOffset {
                         item_ix: row,
                         offset_in_item: px(0.0),
@@ -739,7 +826,9 @@ impl RenderOnce for SelectableList {
                         if e.pressed_button != Some(MouseButton::Left) {
                             moved.release(); // released out of the window
                             cx.notify(view);
-                        } else if drag_past_edge(&moved, &handle, bounds, row_h, e.position) {
+                        } else if !split
+                            && drag_past_edge(&moved, &handle, bounds, row_h, e.position)
+                        {
                             cx.notify(view);
                         }
                     });
@@ -767,16 +856,17 @@ impl RenderOnce for SelectableList {
     }
 }
 
-/// The scroll state of the wrapped list kept under `id`, for `doc`. A new
-/// doc (the diff reloaded once lines are staged, say) is measured again
-/// but keeps the place scrolled to.
+/// The scroll state of the wrapped list kept under `id`, for `doc` shown
+/// in `items` rows. A new doc (the diff reloaded once lines are staged,
+/// say) is measured again but keeps the place scrolled to.
 fn wrapped_state(
     id: &SharedString,
     doc: &Arc<DiffDoc>,
+    items: usize,
     window: &mut Window,
     cx: &mut App,
 ) -> ListState {
-    let shows = (Arc::as_ptr(doc).addr(), doc.rows.len());
+    let shows = (Arc::as_ptr(doc).addr(), items);
     let row_h = code_row_height(cx);
     let kept = window.use_keyed_state(SharedString::from(format!("{id}-wrapped")), cx, |_, _| {
         (None, ListState::new(0, ListAlignment::Top, px(400.0)))
@@ -1022,7 +1112,9 @@ pub(crate) fn on_key<V: Staging>(
 }
 
 /// Renders one row of a flattened diff: one line high, or with `wrap` a
-/// line's row as tall as its wrapped line.
+/// line's row as tall as its wrapped line; a line on one `half` of a split
+/// diff numbers it on that side only.
+#[allow(clippy::too_many_arguments)] // the row and how it is shown
 fn render_diff_row<V: Staging>(
     doc: &Arc<DiffDoc>,
     index: usize,
@@ -1030,6 +1122,7 @@ fn render_diff_row<V: Staging>(
     side: Option<DiffSide>,
     armed: Option<&str>,
     wrap: bool,
+    half: Option<Half>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let base = div()
@@ -1065,7 +1158,7 @@ fn render_diff_row<V: Staging>(
             .into_any_element(),
         DiffRow::Hunk(f, h) => render_hunk_header(base, doc, index, (f, h), side, armed, cx),
         DiffRow::Line(..) | DiffRow::Gap(..) => {
-            render_line_row(doc, index, row, side, armed, wrap, cx)
+            render_line_row(doc, index, row, side, armed, wrap, half, cx)
         }
     }
 }
@@ -1145,6 +1238,7 @@ fn render_line_row<V: Staging>(
     side: Option<DiffSide>,
     armed: Option<&str>,
     wrap: bool,
+    half: Option<Half>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let (block, l) = match row {
@@ -1169,7 +1263,12 @@ fn render_line_row<V: Staging>(
         .text_selection()
         .on_row(index, doc.row_text(index).len());
     let marks = doc.find_marks(index);
-    let group = SharedString::from(format!("diff-line-{index}"));
+    // An unchanged line shows on both halves of a split diff.
+    let group = SharedString::from(match half {
+        None => format!("diff-line-{index}"),
+        Some(Half::Old) => format!("diff-line-{index}-old"),
+        Some(Half::New) => format!("diff-line-{index}-new"),
+    });
     let actions = side.map(|side| {
         let target = picked.map(|h| (f, h, l));
         line_actions(doc, side, target, armed, &group, cx)
@@ -1183,6 +1282,7 @@ fn render_line_row<V: Staging>(
         &marks,
         actions,
         wrap,
+        half,
         cx,
     );
     // A commit's diff edits the file as it is in the working copy.
@@ -1342,7 +1442,8 @@ fn text_handlers<V: Staging>(
 /// its line break is) drawn over them, and the text's layout. A
 /// `selected` line has its gutter in the accent color. The gutter starts
 /// with `actions`, a working-copy line's buttons. With `wrap` the text
-/// wraps at the row's width, the row growing as tall as it.
+/// wraps at the row's width, the row growing as tall as it. On one `half`
+/// of a split diff, the gutter has that side's line number only.
 #[allow(clippy::too_many_arguments)] // a line and its marks
 fn diff_line_row(
     line: &DiffLine,
@@ -1353,6 +1454,7 @@ fn diff_line_row(
     marks: &[(Range<usize>, bool)],
     actions: Option<Div>,
     wrap: bool,
+    half: Option<Half>,
     cx: &App,
 ) -> (Div, TextLayout) {
     let row_h = code_row_height(cx);
@@ -1430,11 +1532,15 @@ fn diff_line_row(
                 .border_color(color(cx, T::BorderSubtle))
                 .text_color(color(cx, if selected { T::AccentFg } else { T::FgSubtle }))
                 .children(actions)
-                .child(format!(
-                    "{:>width$} {:>width$}",
-                    number(line.old_lineno),
-                    number(line.new_lineno)
-                ))
+                .child(match half {
+                    None => format!(
+                        "{:>width$} {:>width$}",
+                        number(line.old_lineno),
+                        number(line.new_lineno)
+                    ),
+                    Some(Half::Old) => format!("{:>width$}", number(line.old_lineno)),
+                    Some(Half::New) => format!("{:>width$}", number(line.new_lineno)),
+                })
                 .child(
                     div()
                         .text_color(color(cx, if selected { T::AccentFg } else { marker_fg }))
@@ -1485,6 +1591,18 @@ pub(crate) fn render_open<V: Staging>(
     let editing = file_edit::current(v, side.map(|_| title.as_str()), cx);
     let (image, svg) = image_part(v, side, doc.as_ref(), editing, cx);
     let (id, doc, full_file) = whole_file(v, id, doc, side, !editing && image.is_none(), cx);
+    // Hunk / Inline / Split, while the diff shows as lines.
+    let lines = !editing && image.is_none() && doc.as_ref().is_some_and(|d| !d.rows.is_empty());
+    let split = lines && v.panel().split;
+    // The rest of a file new in the index shows whole, never as hunks.
+    let forced = lines && full_file.is_none() && full::forced(v);
+    let layout = lines.then(|| Layout::shown(full_file, split, forced));
+    // Each layout keeps its own scroll.
+    let id = if split {
+        SharedString::from(format!("{id}-split"))
+    } else {
+        id
+    };
     let keys = keys_hint(side, image.is_some());
     // Wrap, while the diff shows as lines.
     let wrap = (!editing && image.is_none() && doc.as_ref().is_some_and(|d| !d.rows.is_empty()))
@@ -1548,7 +1666,7 @@ pub(crate) fn render_open<V: Staging>(
             )
         })
         .when_some(svg, |header, shown| header.child(svg_button(shown, cx)))
-        .when_some(full_file, |h, on| h.child(full_file_button(on, cx)))
+        .when_some(layout, |h, layout| h.child(layout_chips(layout, cx)))
         .when_some(wrap, |h, on| h.child(wrap_button(on, cx)))
         .when(!editing, |header| header.children(extra))
         .when_some(edit_at, |header, line| {
@@ -1567,7 +1685,7 @@ pub(crate) fn render_open<V: Staging>(
         _ if editing => file_edit::render_body(v, cx),
         (_, Some(image)) => image.into_any_element(),
         (Some(doc), None) if doc.rows.is_empty() => body_note(empty_note(side), cx),
-        (Some(doc), None) => diff_list(id, doc, side, None, v.panel().wrap, cx),
+        (Some(doc), None) => diff_list(id, doc, side, None, v.panel().wrap, split, cx),
         (None, None) => body_note("Loading diff…", cx),
     };
     div()
@@ -1735,22 +1853,107 @@ fn svg_button<V: Staging>(shown: bool, cx: &mut Context<V>) -> Stateful<Div> {
     ))
 }
 
-/// The button showing the whole file or the changes only (`on`: the
-/// whole file).
-fn full_file_button<V: Staging>(on: bool, cx: &mut Context<V>) -> Stateful<Div> {
-    let (label, other) = if on {
-        ("Changes only", "Full file")
-    } else {
-        ("Full file", "Changes only")
-    };
-    steady_button("diff-full-file", label, &[other], cx).on_click(cx.listener(
-        |v: &mut V, _, _, cx| {
-            let panel = v.panel();
-            panel.full_file = !panel.full_file;
-            panel.full = None;
-            cx.notify();
-        },
-    ))
+/// How an open diff's lines are laid out, as its header's chips offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffLayout {
+    /// The hunks, with Git's context lines.
+    Hunk,
+    /// The whole file, the changes inline.
+    Inline,
+    /// The old side left of the new.
+    Split,
+}
+
+impl DiffLayout {
+    const ALL: [Self; 3] = [Self::Hunk, Self::Inline, Self::Split];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hunk => "Hunk",
+            Self::Inline => "Inline",
+            Self::Split => "Split",
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Hunk => "The changes, with a few lines around each",
+            Self::Inline => "The whole file, the changes inline",
+            Self::Split => "The old version left of the new one",
+        }
+    }
+}
+
+/// The layouts an open diff offers and the one shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    shown: DiffLayout,
+    /// The hunks only can be shown (not the rest of a file new in the
+    /// index, always whole).
+    hunk: bool,
+    /// The whole file can be shown inline.
+    inline: bool,
+}
+
+impl Layout {
+    /// From what [`whole_file`] said of the whole file (`None`: no choice,
+    /// `Some(on)`: shown or not) and whether the diff shows split.
+    fn shown(full_file: Option<bool>, split: bool, forced: bool) -> Self {
+        let shown = match full_file {
+            _ if split => DiffLayout::Split,
+            Some(true) => DiffLayout::Inline,
+            None if forced => DiffLayout::Inline,
+            _ => DiffLayout::Hunk,
+        };
+        Self {
+            shown,
+            hunk: !forced,
+            inline: full_file.is_some() || forced,
+        }
+    }
+
+    fn offers(self, layout: DiffLayout) -> bool {
+        match layout {
+            DiffLayout::Hunk => self.hunk,
+            DiffLayout::Inline => self.inline,
+            DiffLayout::Split => true,
+        }
+    }
+}
+
+/// The chips choosing an open diff's layout: Hunk, Inline, Split, those
+/// `layout` offers, the one shown highlighted. The choice carries over to
+/// the next diff.
+fn layout_chips<V: Staging>(layout: Layout, cx: &mut Context<V>) -> Div {
+    div().flex().flex_none().gap_1().children(
+        DiffLayout::ALL
+            .into_iter()
+            .filter(|&l| layout.offers(l))
+            .map(|l| {
+                chip(
+                    SharedString::from(format!("diff-layout-{}", l.label())),
+                    l.label(),
+                    layout.shown == l,
+                    cx,
+                )
+                .tooltip(move |_, cx| TextTooltip::view(&[l.tooltip().into()], cx))
+                .on_click(cx.listener(move |v: &mut V, _, _, cx| {
+                    let panel = v.panel();
+                    match l {
+                        DiffLayout::Hunk | DiffLayout::Inline => {
+                            let whole = l == DiffLayout::Inline;
+                            if panel.full_file != whole {
+                                panel.full_file = whole;
+                                panel.full = None;
+                            }
+                            panel.split = false;
+                        }
+                        DiffLayout::Split => panel.split = true,
+                    }
+                    cx.notify();
+                }))
+            }),
+    )
 }
 
 /// The button wrapping long lines at the view's width or scrolling them
@@ -1938,6 +2141,36 @@ pub(crate) fn step(
 mod tests {
     use super::*;
     use archipel_model::diff::Hunk;
+
+    #[test]
+    fn the_layouts_offered_follow_what_the_file_can_show() {
+        let offered = |l: Layout| -> Vec<DiffLayout> {
+            DiffLayout::ALL
+                .into_iter()
+                .filter(|&d| l.offers(d))
+                .collect()
+        };
+        // A modified file: all three, the hunks or the whole file shown.
+        let hunk = Layout::shown(Some(false), false, false);
+        assert_eq!(hunk.shown, DiffLayout::Hunk);
+        assert_eq!(offered(hunk), DiffLayout::ALL);
+        assert_eq!(
+            Layout::shown(Some(true), false, false).shown,
+            DiffLayout::Inline
+        );
+        assert_eq!(
+            Layout::shown(Some(true), true, false).shown,
+            DiffLayout::Split
+        );
+        // No whole file (an added or binary file): hunks or split.
+        let added = Layout::shown(None, false, false);
+        assert_eq!(added.shown, DiffLayout::Hunk);
+        assert_eq!(offered(added), [DiffLayout::Hunk, DiffLayout::Split]);
+        // The rest of a file new in the index: always whole.
+        let forced = Layout::shown(None, false, true);
+        assert_eq!(forced.shown, DiffLayout::Inline);
+        assert_eq!(offered(forced), [DiffLayout::Inline, DiffLayout::Split]);
+    }
 
     fn file(lines: &[(LineOrigin, &str)]) -> FileDiff {
         FileDiff {

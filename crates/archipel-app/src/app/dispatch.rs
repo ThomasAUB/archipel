@@ -166,6 +166,7 @@ impl App {
             Command::ToggleCategory(key) => self.toggle_category(key),
             Command::ToggleCategoryFilter(key) => self.toggle_category_filter(key),
             Command::RenameCategory(old, new) => self.rename_category(&old, new.as_deref())?,
+            Command::CategorizeByGroup(ids) => self.categorize_by_group(ids),
             Command::CancelScan => self.cancel_scan(),
             Command::AddRepos(paths) => self.add_repos(&paths)?,
             Command::RemoveRepo(repo) => self.remove_repo(repo)?,

@@ -4,11 +4,12 @@
 //! Category names match regardless of case: a name typed with another case
 //! than an existing category reuses that category's spelling.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use archipel_model::RepoId;
 
 use super::{App, AppError, AppEvent, Session, lock, toggle};
+use crate::forge::{RemoteLocation, pick_remote};
 use crate::groups::{
     RepoGroup, category_filter_keys, distinct_categories, group_by_category, normalize_category,
 };
@@ -96,6 +97,60 @@ impl App {
         Ok(())
     }
 
+    /// Sets the category of the repos `ids` (every repo of the project when
+    /// empty) to the group their remote (`origin` first) is in on its forge:
+    /// `sw/libs` for `git@gitlab.example.com:sw/libs/juce.git`. The remotes
+    /// are read off the caller's thread; repos without a remote, or whose
+    /// remote has no group, keep their category. A notice says how many
+    /// were set.
+    pub(super) fn categorize_by_group(&self, ids: Vec<RepoId>) {
+        let ids = if ids.is_empty() {
+            lock(&self.session).as_ref().map_or_else(Vec::new, |s| {
+                s.def.repos.iter().map(|r| r.path.id()).collect()
+            })
+        } else {
+            ids
+        };
+        // A worktree row's remotes are its repo's.
+        let repos: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| self.main_row(id).ok())
+            .collect();
+        if repos.is_empty() {
+            return;
+        }
+        let remotes = self.services.git.remotes.clone();
+        let me = self.me.clone();
+        self.scheduler.runtime().spawn_blocking(move || {
+            let mut by_group: BTreeMap<String, Vec<RepoId>> = BTreeMap::new();
+            let mut without = 0usize;
+            for (id, path) in repos {
+                let group = remotes.remotes(&path).ok().and_then(|r| {
+                    let remote = pick_remote(&r, None)?;
+                    RemoteLocation::parse(&remote.url)?.group()
+                });
+                match group {
+                    Some(g) => by_group.entry(g).or_default().push(id),
+                    None => without += 1,
+                }
+            }
+            let Some(app) = me.upgrade() else {
+                return;
+            };
+            let groups = by_group.len();
+            let mut set = 0usize;
+            for (group, ids) in by_group {
+                match app.set_category(&ids, Some(&group)) {
+                    Ok(()) => set += ids.len(),
+                    Err(e) => {
+                        app.emit(AppEvent::Notice(format!("Set category {group}: {e}")));
+                    }
+                }
+            }
+            app.emit(AppEvent::Notice(group_notice(set, groups, without)));
+        });
+    }
+
     /// Collapses or expands a sidebar category group (empty: "Uncategorized").
     pub(super) fn toggle_category(&self, key: String) {
         self.update_ui_state(|ui| toggle(&mut ui.collapsed_categories, key));
@@ -150,4 +205,33 @@ impl App {
             &s.ui.collapsed_categories,
         )
     }
+}
+
+/// What setting the categories from the forge groups did: `set` repos in
+/// `groups` categories, `without` left as they were.
+fn group_notice(set: usize, groups: usize, without: usize) -> String {
+    let repos = |n: usize| {
+        if n == 1 {
+            "1 repo".to_owned()
+        } else {
+            format!("{n} repos")
+        }
+    };
+    if set == 0 {
+        return "No repo has a forge group: categories left as they were".to_owned();
+    }
+    let categories = if groups == 1 {
+        "category"
+    } else {
+        "categories"
+    };
+    let left = if without > 0 {
+        format!("; {} without a group left as they were", repos(without))
+    } else {
+        String::new()
+    };
+    format!(
+        "{} categorized by forge group ({groups} {categories}){left}",
+        repos(set)
+    )
 }

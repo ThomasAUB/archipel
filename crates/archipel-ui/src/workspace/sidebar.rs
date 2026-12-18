@@ -2,13 +2,15 @@
 //! grouped by category, sized to fit their names.
 
 use archipel_app::dashboard::{DashboardRow, RepoStatus};
+use archipel_app::groups::filter_groups;
 use archipel_app::{Command, ProjectIcon};
 use archipel_theme::ColorToken as T;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, ObjectFit, Pixels, SharedString,
-    TextRun, Window, div, font, img, px, rems,
+    AnyElement, ClickEvent, Context, Entity, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit,
+    Pixels, SharedString, Subscription, TextRun, Window, div, font, img, px, rems,
 };
 
 use crate::forge_panel::ForgeTab;
@@ -21,6 +23,56 @@ use super::menus::Menu;
 use super::overlays::PaletteKind;
 
 impl Workspace {
+    /// The sidebar's search input: typing narrows the repo list, Enter
+    /// opens the first repo listed.
+    pub(super) fn new_repo_filter(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Subscription) {
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search repos…"));
+        let sub = cx.subscribe_in(
+            &filter,
+            window,
+            |this: &mut Self, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.sidebar_scroll.set_offset(gpui_kit::Point::default());
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.open_first_filtered(cx),
+                _ => {}
+            },
+        );
+        (filter, sub)
+    }
+
+    /// Enter in the sidebar's search: opens the first repo it lists.
+    fn open_first_filtered(&mut self, cx: &mut Context<Self>) {
+        let filter = self.repo_filter.read(cx).value().to_string();
+        if filter.trim().is_empty() {
+            return;
+        }
+        let first = filter_groups(self.core.sidebar_groups(), &filter)
+            .into_iter()
+            .find_map(|g| g.rows.into_iter().next());
+        if let Some(row) = first {
+            self.dispatch(Command::Select(Some(row.id)), cx);
+            self.dispatch(Command::OpenRepoTab(row.id), cx);
+        }
+    }
+
+    /// Esc in the sidebar's search clears it and gives the keyboard back to
+    /// the workspace.
+    fn repo_filter_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.key != "escape" {
+            return;
+        }
+        self.repo_filter
+            .update(cx, |f, cx| f.set_value("", window, cx));
+        self.focus.focus(window, cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     #[allow(clippy::too_many_lines)] // declarative element tree
     pub(super) fn render_sidebar(
         &mut self,
@@ -29,14 +81,17 @@ impl Workspace {
     ) -> impl IntoElement {
         let identity = self.core.identity();
         let groups = self.core.sidebar_groups();
+        // Headers only once at least one repo has a category (spec §1),
+        // decided before the search narrows the groups.
+        let grouped = groups.len() > 1 || groups.first().is_some_and(|g| g.category.is_some());
+        let filter = self.repo_filter.read(cx).value().to_string();
+        let groups = filter_groups(groups, &filter);
         let selected = self
             .core
             .ui_state()
             .map(|u| u.batch_selection())
             .unwrap_or_default();
         let hover = color(cx, T::BgHover);
-        // Headers only once at least one repo has a category (spec §1).
-        let grouped = groups.len() > 1 || groups.first().is_some_and(|g| g.category.is_some());
         let expanded_worktrees = self
             .core
             .ui_state()
@@ -263,6 +318,16 @@ impl Workspace {
                     }),
             )
             .child(section("REPOSITORIES", cx))
+            .child(
+                div()
+                    .id("side-search")
+                    .px_2()
+                    .pb_1()
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        this.repo_filter_key(e, window, cx);
+                    }))
+                    .child(Input::new(&self.repo_filter).cleanable(true)),
+            )
             .child(
                 // The scrollbar hangs on this frame, not on the list: drawn
                 // inside the scrolling element, it would be laid out with

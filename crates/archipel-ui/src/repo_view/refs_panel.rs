@@ -14,10 +14,12 @@ use archipel_model::submodule::SubmoduleInfo;
 use archipel_model::ui_state::UiState;
 use archipel_model::{Oid, RepoId};
 use archipel_theme::ColorToken as T;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Window, div, px,
-    uniform_list,
+    AnyElement, ClickEvent, Context, Entity, KeyDownEvent, MouseButton, MouseDownEvent,
+    ScrollStrategy, SharedString, Subscription, Window, div, px, uniform_list,
 };
 
 use crate::theme::{color, radius, repo_surface, row_height, tone};
@@ -109,6 +111,38 @@ impl RepoView {
         })
     }
 
+    /// The refs panel's search input: typing narrows the rows.
+    pub(super) fn new_ref_filter(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Subscription) {
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search branches…"));
+        let sub = cx.subscribe_in(
+            &filter,
+            window,
+            |v: &mut Self, _, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    v.refs_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+            },
+        );
+        (filter, sub)
+    }
+
+    /// Esc in the refs panel's search clears it and gives the keyboard
+    /// back to the repo view.
+    fn ref_filter_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.key != "escape" {
+            return;
+        }
+        self.ref_filter
+            .update(cx, |f, cx| f.set_value("", window, cx));
+        self.focus.focus(window, cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     /// The refs pane at its width with its collapse button, or the thin
     /// strip expanding it back when collapsed.
     pub(super) fn render_refs_pane(&mut self, ui: &UiState, cx: &mut Context<Self>) -> AnyElement {
@@ -122,7 +156,7 @@ impl RepoView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(render_refs_hide(cx))
+            .child(self.render_refs_top(cx))
             .child(
                 // Held to the pane's height, as the graph's list is, so the
                 // list's viewport is the visible part and not its rows.
@@ -148,9 +182,17 @@ impl RepoView {
             .ui_state()
             .unwrap_or_default()
             .collapsed_ref_sections;
-        let is_collapsed = move |title: &str| collapsed.iter().any(|c| c == title);
+        let search = self.ref_filter.read(cx).value().trim().to_lowercase();
+        // While searching, every match shows, collapsed or not.
+        let searching = !search.is_empty();
+        let is_collapsed = move |title: &str| !searching && collapsed.iter().any(|c| c == title);
         let filter = self.branch_filter();
-        let shown = shown_rows(&refs.rows, subs.len(), &is_collapsed);
+        let shown = if searching {
+            let names: Vec<&str> = subs.iter().map(|s| s.name.as_str()).collect();
+            found_rows(&refs.rows, &names, &search)
+        } else {
+            shown_rows(&refs.rows, subs.len(), &is_collapsed)
+        };
         let list = uniform_list(
             "refs",
             shown.len(),
@@ -307,14 +349,38 @@ pub(super) fn branch_drag_and_drop<E: StatefulInteractiveElement>(
         }))
 }
 
-/// The top row of the expanded refs pane: a button collapsing it.
+impl RepoView {
+    /// The top row of the expanded refs pane: the search, then a button
+    /// collapsing the pane.
+    fn render_refs_top(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl_2()
+            .py_1()
+            .child(
+                div()
+                    .id("refs-search")
+                    .flex_1()
+                    .min_w_0()
+                    .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
+                        v.ref_filter_key(e, window, cx);
+                    }))
+                    .child(Input::new(&self.ref_filter).small().cleanable(true)),
+            )
+            .child(render_refs_hide(cx))
+            .into_any_element()
+    }
+}
+
+/// The button collapsing the refs pane.
 fn render_refs_hide(cx: &mut Context<RepoView>) -> AnyElement {
     let hover = color(cx, T::BgHover);
     div()
-        .h(row_height(cx))
         .flex_none()
         .flex()
-        .justify_end()
         .items_center()
         .px_1()
         .child(
@@ -396,6 +462,55 @@ fn shown_rows(rows: &[RefRow], subs: usize, is_collapsed: &dyn Fn(&str) -> bool)
         shown.extend(base + 1..=base + subs);
     }
     shown
+}
+
+/// Indices of the rows of `rows` whose name holds `search` (lowercase),
+/// each with the section header and the folders above it, then, when some
+/// of the submodules `subs` match, the submodules header and those
+/// (indices past `rows`, as in [`shown_rows`]).
+fn found_rows(rows: &[RefRow], subs: &[&str], search: &str) -> Vec<usize> {
+    let holds = |name: &str| name.to_lowercase().contains(search);
+    let mut found = Vec::new();
+    // The header and the open folders above the current row, each with
+    // whether it is already listed.
+    let mut header: Option<(usize, bool)> = None;
+    let mut folders: Vec<(usize, bool)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let hit = match row {
+            RefRow::Header(..) => {
+                header = Some((i, false));
+                folders.clear();
+                continue;
+            }
+            RefRow::Folder { depth, .. } => {
+                folders.truncate(*depth);
+                folders.push((i, false));
+                continue;
+            }
+            RefRow::Tip { tip, depth, .. } => {
+                folders.truncate(*depth);
+                holds(&tip.name)
+            }
+            RefRow::Worktree(entry) => holds(&entry.label) || holds(&entry.path.to_string_lossy()),
+        };
+        if !hit {
+            continue;
+        }
+        for (at, listed) in header.iter_mut().chain(folders.iter_mut()) {
+            if !*listed {
+                found.push(*at);
+                *listed = true;
+            }
+        }
+        found.push(i);
+    }
+    let base = rows.len();
+    let subs: Vec<usize> = (0..subs.len()).filter(|&s| holds(subs[s])).collect();
+    if !subs.is_empty() {
+        found.push(base);
+        found.extend(subs.into_iter().map(|s| base + 1 + s));
+    }
+    found
 }
 
 fn indent(depth: usize) -> gpui_kit::Pixels {
@@ -934,6 +1049,76 @@ mod tests {
                 _ => String::new(),
             })
             .collect()
+    }
+
+    /// LOCAL and REMOTE sections of `local` and `remote` branches.
+    fn sections(local: &[&str], remote: &[&str]) -> Vec<RefRow> {
+        let tips = |names: &[&str], kind: RefKind| -> Vec<(RefTip, bool)> {
+            names
+                .iter()
+                .map(|n| {
+                    let tip = RefTip {
+                        name: (*n).into(),
+                        kind,
+                        target: Oid::from_hex(&"0".repeat(40)).unwrap(),
+                    };
+                    (tip, false)
+                })
+                .collect()
+        };
+        let mut rows = vec![RefRow::Header("LOCAL", local.len())];
+        rows.extend(folder_rows("LOCAL", tips(local, RefKind::LocalBranch)));
+        rows.push(RefRow::Header("REMOTE", remote.len()));
+        rows.extend(folder_rows("REMOTE", tips(remote, RefKind::RemoteBranch)));
+        rows
+    }
+
+    /// The rows found for `search` as text: a header by its title, a
+    /// folder as `name/`, a branch by its full name, a submodule as `sub:`.
+    fn found(rows: &[RefRow], subs: &[&str], search: &str) -> Vec<String> {
+        found_rows(rows, subs, search)
+            .into_iter()
+            .map(|i| match rows.get(i) {
+                Some(RefRow::Header(t, _)) => (*t).to_owned(),
+                Some(RefRow::Folder { name, .. }) => format!("{name}/"),
+                Some(RefRow::Tip { tip, .. }) => tip.name.clone(),
+                Some(RefRow::Worktree(_)) => "worktree".to_owned(),
+                None if i == rows.len() => "SUBMODULES".to_owned(),
+                None => format!("sub:{}", subs[i - rows.len() - 1]),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_search_lists_matches_with_their_header_and_folders() {
+        let rows = sections(
+            &["develop", "feat/cpp20", "feature/the_bump"],
+            &[
+                "origin/ALV-805",
+                "origin/bugfix/sign_test",
+                "origin/feature/bump",
+            ],
+        );
+        let subs = ["libs/bumper", "glm"];
+        assert_eq!(
+            found(&rows, &subs, "bump"),
+            [
+                "LOCAL",
+                "feature/",
+                "feature/the_bump",
+                "REMOTE",
+                "origin/",
+                "feature/",
+                "origin/feature/bump",
+                "SUBMODULES",
+                "sub:libs/bumper",
+            ]
+        );
+        assert_eq!(
+            found(&rows, &subs, "alv"),
+            ["REMOTE", "origin/", "origin/ALV-805"]
+        );
+        assert!(found(&rows, &subs, "nothing").is_empty());
     }
 
     #[test]

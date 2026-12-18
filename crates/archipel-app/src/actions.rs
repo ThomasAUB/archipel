@@ -90,6 +90,10 @@ pub enum Command {
     /// Rename a category on every repo using it; `None` or blank removes
     /// it (its repos become uncategorized).
     RenameCategory(String, Option<String>),
+    /// Set the category of repos (every repo of the project when empty) to
+    /// the group their remote is in on its forge (a GitLab group and its
+    /// subgroups, `sw/libs`); repos without one are left as they are.
+    CategorizeByGroup(Vec<RepoId>),
     /// Stop the folder scan of a launch from a directory.
     CancelScan,
     /// Add repositories to the open project.
@@ -591,6 +595,18 @@ impl ActionRegistry {
             "Set the category of selected repos…",
             with_selection,
         ));
+        r.register(Arc::new(SimpleAction::new(
+            "repos.categorize_by_group",
+            "Set the category of selected repos from their GitLab group",
+            with_selection,
+            |c| Some(Command::CategorizeByGroup(c.targets())),
+        )));
+        r.register(Arc::new(SimpleAction::new(
+            "project.categorize_by_group",
+            "Set the category of every repo from its GitLab group",
+            with_project,
+            |_| Some(Command::CategorizeByGroup(Vec::new())),
+        )));
         r.register(Arc::new(SimpleAction::new(
             "repos.show_hidden",
             "Show / don't show hidden repos",
