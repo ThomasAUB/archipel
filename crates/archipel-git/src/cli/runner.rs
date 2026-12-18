@@ -174,6 +174,12 @@ impl Runner {
     }
 
     fn spawn(&self, cmd: &mut Cmd<'_>) -> Result<Child, GitError> {
+        // Cancelled already: git is not started. Once it runs, the watch
+        // only sees the cancellation while it lasts, so a quick command
+        // would otherwise finish as if nothing was asked.
+        if cmd.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GitError::Cancelled);
+        }
         let mut child = self.command(cmd).spawn().map_err(|e| GitError::Io {
             path: self.program.clone(),
             message: format!("cannot run git: {e}"),
