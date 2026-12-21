@@ -105,8 +105,13 @@ fn centered(view: AnyElement) -> AnyElement {
 }
 
 impl Workspace {
-    /// The open overlay over a backdrop catching clicks outside it.
+    /// The open overlay over a backdrop catching clicks outside it. The
+    /// Commit Panel has none: a side panel, it leaves the dashboard usable
+    /// (its filters and sorting, which the panel follows).
     pub(super) fn render_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some((Overlay::Commit(c), _)) = &self.overlay {
+            return Some(c.clone().into_any_element());
+        }
         self.overlay.as_ref().map(|(o, _)| {
             let view = match o {
                 Overlay::Palette(p) => p.clone().into_any_element(),
@@ -847,12 +852,19 @@ impl Workspace {
         self.open_palette(PaletteKind::Category(targets), window, cx);
     }
 
-    pub(super) fn open_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the multi-repo commit panel; `only`: the repos to select
+    /// (a dashboard selection), else every repo with staged changes.
+    pub(super) fn open_commit(
+        &mut self,
+        only: Option<Vec<RepoId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.core.project().is_none() {
             return;
         }
         let core = self.core.clone();
-        let panel = cx.new(|cx| CommitPanel::new(core, window, cx));
+        let panel = cx.new(|cx| CommitPanel::new(core, only, window, cx));
         let sub = cx.subscribe_in(
             &panel,
             window,

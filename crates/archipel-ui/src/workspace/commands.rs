@@ -97,7 +97,7 @@ impl Workspace {
             "project.add_repos" => self.add_repos(cx),
             "project.new_repo" => self.open_new_repo(window, cx),
             "project.clone" | "forge.clone" => self.open_forge(ForgeTab::Clone, window, cx),
-            "commit.open" | "commit.submit" => self.open_commit(window, cx),
+            "commit.open" | "commit.submit" => self.open_commit(None, window, cx),
             "repos.checkout_all" => self.open_palette(PaletteKind::Checkout, window, cx),
             "repos.branch_all" => self.open_palette(PaletteKind::Branch, window, cx),
             "repos.tag_all" => self.open_palette(PaletteKind::Tag, window, cx),
