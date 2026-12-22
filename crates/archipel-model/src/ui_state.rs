@@ -165,7 +165,7 @@ pub struct UiState {
     /// Relative widths of the dashboard columns the user resized, by
     /// column id; the others keep their default width.
     pub column_widths: BTreeMap<String, f32>,
-    /// Whether the sidebar is collapsed.
+    /// Whether the sidebar (project and repos) is collapsed to a thin strip.
     pub sidebar_collapsed: bool,
     /// Height of the operations drawer in logical pixels.
     pub drawer_height: f32,

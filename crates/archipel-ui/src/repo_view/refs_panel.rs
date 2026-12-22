@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 
 use crate::theme::{color, radius, repo_surface, row_height, tone};
-use crate::widgets::{SHORT_OID, TextTooltip, scroll_list};
+use crate::widgets::{SHORT_OID, TextTooltip, collapse_button, collapsed_strip, scroll_list};
 
 use super::RepoView;
 use super::menu::{MenuAction, MenuTarget};
@@ -377,27 +377,13 @@ impl RepoView {
 
 /// The button collapsing the refs pane.
 fn render_refs_hide(cx: &mut Context<RepoView>) -> AnyElement {
-    let hover = color(cx, T::BgHover);
     div()
         .flex_none()
         .flex()
         .items_center()
         .px_1()
         .child(
-            div()
-                .id("refs-hide")
-                .px_1p5()
-                .rounded(radius(cx))
-                .border_1()
-                .border_color(color(cx, T::Border))
-                .bg(color(cx, T::BgElevated))
-                .cursor_pointer()
-                .text_sm()
-                .line_height(px(14.0))
-                .text_color(color(cx, T::FgDefault))
-                .hover(move |s| s.bg(hover))
-                .child("◂")
-                .tooltip(|_, cx| TextTooltip::view(&["Collapse the refs pane".into()], cx))
+            collapse_button("refs-hide", "Collapse the refs pane", cx)
                 .on_click(cx.listener(|v, _, _, cx| v.toggle_refs_pane(cx))),
         )
         .into_any_element()
@@ -405,23 +391,7 @@ fn render_refs_hide(cx: &mut Context<RepoView>) -> AnyElement {
 
 /// The collapsed refs pane: a thin strip, a click expands it.
 fn render_refs_strip(cx: &mut Context<RepoView>) -> AnyElement {
-    let hover = color(cx, T::BgHover);
-    div()
-        .id("refs-strip")
-        .w(px(22.0))
-        .flex_none()
-        .flex()
-        .flex_col()
-        .items_center()
-        .bg(repo_surface(cx))
-        .border_r_1()
-        .border_color(color(cx, T::BorderSubtle))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .text_sm()
-        .text_color(color(cx, T::FgDefault))
-        .child(div().h(row_height(cx)).flex().items_center().child("▸"))
-        .tooltip(|_, cx| TextTooltip::view(&["Show branches, tags and submodules".into()], cx))
+    collapsed_strip("refs-strip", "Show branches, tags and submodules", cx)
         .on_click(cx.listener(|v, _, _, cx| v.toggle_refs_pane(cx)))
         .into_any_element()
 }
