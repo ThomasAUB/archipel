@@ -3,10 +3,18 @@
 //! shows on both sides, a run of removed lines faces the run of added
 //! lines that follows it (the longer run against blanks), and the file,
 //! note and hunk headers span both sides.
+//!
+//! Lines longer than their side scroll sideways, both sides together, the
+//! gutters and headers staying in place: the list itself keeps the view's
+//! width, and each line's text is drawn shifted (see
+//! [`crate::side_scroll`]).
 
 use archipel_model::diff::LineOrigin;
+use gpui_kit::prelude::*;
+use gpui_kit::{App, Pixels, div};
 
-use super::{DiffDoc, DiffRow};
+use super::{DiffDoc, DiffRow, actions_slot, line_gutter};
+use crate::side_scroll::Ruler;
 
 /// One row of a split diff: the doc's rows it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +32,34 @@ pub(crate) enum Half {
     Old,
     /// The right: the new version's line numbers.
     New,
+}
+
+/// Where a line of a split diff is drawn.
+#[derive(Clone, Copy)]
+pub(crate) struct Cell {
+    pub(super) half: Half,
+    /// How far its text is scrolled sideways (zero or negative).
+    pub(super) shift: Pixels,
+}
+
+/// What `doc`'s longest line takes on a side of a split diff whose gutters
+/// have room for `actions` buttons.
+pub(super) fn ruler(doc: &DiffDoc, actions: usize, cx: &App) -> Option<Ruler> {
+    let line = doc.line_at(doc.widest)?;
+    Some(Ruler {
+        // A side, with the separator between them.
+        room: div().w_1_2().border_r_1(),
+        gutter: line_gutter(
+            line,
+            doc.lineno_width,
+            false,
+            (actions > 0).then(|| actions_slot(actions)),
+            false,
+            Some(Half::Old),
+            cx,
+        ),
+        text: line.content.trim_end_matches('\r').to_owned().into(),
+    })
 }
 
 /// A doc's rows laid out side by side.

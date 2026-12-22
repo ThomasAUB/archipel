@@ -219,9 +219,7 @@ pub fn sync_toolkit_theme(cx: &mut App) {
         k.scrollbar_mode = ScrollbarMode::Always;
         // Code in the editor and the file viewer takes the theme's syntax
         // colors, as diffs do.
-        if let Some(syntax) = syntax {
-            k.highlight_theme = Arc::new(highlight_theme(&k.highlight_theme, syntax));
-        }
+        k.highlight_theme = Arc::new(highlight_theme(&k.highlight_theme, syntax, bg_panel));
         let k = &mut k.colors;
         k.background = bg_app;
         k.foreground = fg;
@@ -270,10 +268,18 @@ pub fn sync_toolkit_theme(cx: &mut App) {
     });
 }
 
-/// `base` with `syntax` colors.
-fn highlight_theme(base: &HighlightTheme, syntax: SyntaxColors) -> HighlightTheme {
+/// `base` with `syntax` colors and an opaque `gutter`: the editor's text
+/// scrolls sideways under its line numbers.
+fn highlight_theme(
+    base: &HighlightTheme,
+    syntax: Option<SyntaxColors>,
+    gutter: Hsla,
+) -> HighlightTheme {
     let mut theme = base.clone();
-    theme.style.syntax = syntax;
+    if let Some(syntax) = syntax {
+        theme.style.syntax = syntax;
+    }
+    theme.style.editor_gutter_background = Some(gutter);
     theme
 }
 
