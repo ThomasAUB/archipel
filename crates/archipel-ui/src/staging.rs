@@ -25,8 +25,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, MouseButton, MouseDownEvent,
-    Pixels, Point, SharedString, Stateful, Subscription, Window, div, px,
+    AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, MouseButton,
+    MouseDownEvent, Pixels, Point, SharedString, Stateful, Subscription, Window, div, px,
 };
 
 use crate::armed::Armed;
@@ -1523,6 +1523,7 @@ fn file_row<V: Staging>(
     };
     let (p1, p2, p3, p4) = (path.clone(), path.clone(), path.clone(), path.clone());
     let tracked = matches!(c.state, FileState::Tracked { .. });
+    let stageable = side == DiffSide::Unstaged && c.state != FileState::Conflicted;
     let is_open = open.is_some_and(|(f, s)| *f == path && *s == side);
     let (action, icon) = if side == DiffSide::Staged {
         ("Unstage", IconName::Minus)
@@ -1540,8 +1541,20 @@ fn file_row<V: Staging>(
     .gap_2()
     .px_2()
     .h(row_height(cx))
-    .on_click(cx.listener(move |v: &mut V, _, window, cx| {
-        v.click_file(p1.clone(), side, window, cx);
+    .on_click(cx.listener(move |v: &mut V, e: &ClickEvent, window, cx| {
+        // Every second click of a quick series: once a file is staged, the
+        // next one is under the mouse. Not a conflicted file: staging it
+        // marks it resolved.
+        if stageable && e.click_count().is_multiple_of(2) {
+            let files = vec![p1.clone()];
+            v.run_job(
+                "Stage".into(),
+                cx,
+                Box::new(move |a, p, _| a.stage(p, &files)),
+            );
+        } else {
+            v.click_file(p1.clone(), side, window, cx);
+        }
     }))
     .child(
         div()
