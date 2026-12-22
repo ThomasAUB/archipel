@@ -195,7 +195,7 @@ Repo Toolbar instead (`render_body`). [staging.rs](../crates/archipel-ui/src/sta
 | **Branch Section** | Switch to another local branch or create one. |
 | **Unstaged Files** | Working-tree changes, with Stage all / Discard all and per-file stage / discard. Discard asks for a second click. A double-click on a file stages it (not a conflicted one). |
 | **File Menu** | Right-click on an unstaged or staged file: Stash file, and Add to stash “…” for each stash made on the current commit. ([file_menu.rs](../crates/archipel-ui/src/file_menu.rs)) |
-| **Staged Files** | The "ready to commit" list, in the accent color, with Unstage all. |
+| **Staged Files** | The "ready to commit" list, in the accent color, with Unstage all and per-file unstage. A double-click on a file unstages it. |
 | **Commit Box** | Message input and Commit / Commit and push. |
 | **Conventional Chips** | Above the message, when the Conventional Commits helper shows: type chips, `!` and scope suggestions editing the `type(scope)!: ` header. ([conventional.rs](../crates/archipel-ui/src/conventional.rs)) |
 | **Conventional Lint** | Muted line under the message listing the Conventional Commits rules it breaks; only a warning. |

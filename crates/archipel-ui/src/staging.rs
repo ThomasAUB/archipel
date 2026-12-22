@@ -1529,7 +1529,7 @@ fn file_row<V: Staging>(
     let (p1, p2, p3, p4) = (path.clone(), path.clone(), path.clone(), path.clone());
     let tracked = matches!(c.state, FileState::Tracked { .. });
     let change = c.clone();
-    let stageable = side == DiffSide::Unstaged && c.state != FileState::Conflicted;
+    let conflicted = c.state == FileState::Conflicted;
     let is_open = open.is_some_and(|(f, s)| *f == path && *s == side);
     let (action, icon) = if side == DiffSide::Staged {
         ("Unstage", IconName::Minus)
@@ -1548,16 +1548,17 @@ fn file_row<V: Staging>(
     .px_2()
     .h(row_height(cx))
     .on_click(cx.listener(move |v: &mut V, e: &ClickEvent, window, cx| {
-        // Every second click of a quick series: once a file is staged, the
-        // next one is under the mouse. Not a conflicted file: staging it
-        // marks it resolved.
-        if stageable && e.click_count().is_multiple_of(2) {
+        // Every second click of a quick series: once a file is staged or
+        // unstaged, the next one is under the mouse. Not a conflicted file:
+        // staging it marks it resolved.
+        if !conflicted && e.click_count().is_multiple_of(2) {
             let files = vec![p1.clone()];
-            v.run_job(
-                "Stage".into(),
-                cx,
-                Box::new(move |a, p, _| a.stage(p, &files)),
-            );
+            let job: Job = if side == DiffSide::Staged {
+                Box::new(move |a, p, _| a.unstage(p, &files))
+            } else {
+                Box::new(move |a, p, _| a.stage(p, &files))
+            };
+            v.run_job(action.into(), cx, job);
         } else {
             v.click_file(p1.clone(), side, window, cx);
         }
