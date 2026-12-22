@@ -11,13 +11,15 @@ use archipel_app::message::{extractor_for, with_emoji, with_ticket};
 use archipel_model::{RepoId, RepoPath};
 use archipel_ops::{CommitOptions, CommitPlan, Outcome};
 use archipel_theme::ColorToken as T;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, EventEmitter, SharedString, Window, div, px};
 
 use crate::theme::{color, radius};
-use crate::widgets::{ClickIf as _, SHORT_OID, button, check, check_box, primary_button, section};
+use crate::widgets::{
+    ClickIf as _, SHORT_OID, button, check, check_box, primary_button, section, subject_input,
+};
 
 /// What the panel reports to the workspace.
 pub enum CommitPanelEvent {
@@ -57,6 +59,13 @@ impl CommitPanel {
             InputState::new(window, cx).placeholder("Commit message for every selected repo")
         });
         message.update(cx, |m, cx| m.focus(window, cx));
+        // The characters left follow the message.
+        cx.subscribe(&message, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let panel = Self {
             core,
             plan: None,
@@ -358,7 +367,7 @@ impl Render for CommitPanel {
                     .overflow_y_scrollbar()
                     .children(repos),
             )
-            .child(Input::new(&self.message))
+            .child(subject_input(&self.message, cx))
             .child(
                 div()
                     .flex()
