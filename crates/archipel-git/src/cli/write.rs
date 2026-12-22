@@ -455,6 +455,20 @@ impl StashWriter for GitCli {
         self.write(repo, &["stash", "store", "-m", message, &oid.to_hex()])
             .map(drop)
     }
+
+    fn stash_create_paths(
+        &self,
+        repo: &RepoPath,
+        paths: &[String],
+        onto: Option<Oid>,
+        message: &str,
+    ) -> Result<Oid, GitError> {
+        self.create_path_stash(repo, paths, onto, message)
+    }
+
+    fn stash_clear_paths(&self, repo: &RepoPath, paths: &[String]) -> Result<(), GitError> {
+        self.clear_stashed_paths(repo, paths)
+    }
 }
 
 impl WorktreeSnapshots for GitCli {
@@ -650,7 +664,7 @@ fn fetch_updated_refs(stderr: &str) -> bool {
 }
 
 /// Paths as a NUL-separated pathspec file (`--pathspec-from-file=-`).
-fn pathspec_stdin(paths: &[String]) -> Vec<u8> {
+pub(super) fn pathspec_stdin(paths: &[String]) -> Vec<u8> {
     paths.iter().flat_map(|p| p.bytes().chain([0])).collect()
 }
 
