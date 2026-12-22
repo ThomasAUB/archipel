@@ -1307,3 +1307,64 @@ fn path_stashes_refuse_what_would_lose_changes() {
         "not made on the current commit",
     );
 }
+
+#[test]
+fn a_stash_is_split_by_file() {
+    let (repo, path, cli) = setup_three();
+    let root = repo.path().to_path_buf();
+    repo.write("a.txt", "staged\n").unwrap();
+    cli.stage(&path, &["a.txt".into()]).unwrap();
+    repo.write("a.txt", "edited\n").unwrap();
+    repo.git(&["mv", "b.txt", "moved.txt"]).unwrap();
+    std::fs::remove_file(root.join("c.txt")).unwrap();
+    repo.write("new [1].txt", "new\n").unwrap();
+    repo.write("other.txt", "other\n").unwrap();
+    repo.git(&["stash", "push", "-q", "-u", "-m", "all"])
+        .unwrap();
+    let mut stash = cli.stashes(&path).unwrap()[0].oid;
+    let files = |oid: Oid| {
+        repo.git(&[
+            "stash",
+            "show",
+            "--include-untracked",
+            "--no-renames",
+            "--name-only",
+            &oid.to_hex(),
+        ])
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    };
+    let sets: [&[&str]; 5] = [
+        &["new [1].txt"],
+        &["a.txt"],
+        &["moved.txt", "b.txt"],
+        &["other.txt"],
+        &["c.txt"],
+    ];
+    for (i, set) in sets.iter().enumerate() {
+        let paths: Vec<String> = set.iter().map(|&p| p.to_owned()).collect();
+        let before = files(stash);
+        let split = cli.stash_split_paths(&path, stash, &paths, "all").unwrap();
+        let mut taken = files(split.taken);
+        taken.sort();
+        let mut wanted = paths.clone();
+        wanted.sort();
+        assert_eq!(taken, wanted);
+        cli.stash_apply_commit(&path, split.taken).unwrap();
+        assert_eq!(split.left.is_none(), i == sets.len() - 1);
+        if let Some(left) = split.left {
+            let rest: Vec<_> = before.into_iter().filter(|f| !paths.contains(f)).collect();
+            assert_eq!(files(left), rest);
+            let again = cli.stash_split_paths(&path, left, &paths, "all");
+            assert!(again.unwrap_err().to_string().contains("not in this stash"));
+            stash = left;
+        }
+    }
+    assert_eq!(read(&repo, "a.txt"), "edited\n");
+    assert_eq!(read(&repo, "moved.txt"), "b\n");
+    assert_eq!(read(&repo, "new [1].txt"), "new\n");
+    assert_eq!(read(&repo, "other.txt"), "other\n");
+    assert!(!root.join("b.txt").exists() && !root.join("c.txt").exists());
+}

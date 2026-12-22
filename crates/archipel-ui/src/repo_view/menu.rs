@@ -44,6 +44,9 @@ pub(super) enum MenuTarget {
     Ref(RefTip),
     /// A stash, by commit id.
     Stash(Oid),
+    /// A file of a stash: the stash's commit id, and the file's path, then
+    /// its former one when renamed.
+    StashFile(Oid, Vec<String>),
     /// A submodule (refs panel).
     Submodule(SubmoduleInfo),
     /// Branch `source` dropped on branch `target` (drag and drop of
@@ -111,6 +114,8 @@ pub(super) enum MenuAction {
     DeleteRemoteTag(String),
     PushTag(String),
     Stash(Oid, Option<StashApplyMode>),
+    /// Applies or pops the changes of these paths only.
+    StashFile(Oid, Vec<String>, StashApplyMode),
     /// A submodule opened as a repo tab.
     OpenSubmodule(RepoPath),
     /// `git submodule update` of one submodule (path relative to the
@@ -336,6 +341,7 @@ fn menu_entries(
         MenuTarget::Commits(oids) => commits_entries(oids),
         MenuTarget::Ref(tip) => ref_entries(tip, current, local),
         MenuTarget::Stash(oid) => stash_entries(*oid),
+        MenuTarget::StashFile(oid, paths) => stash_file_entries(*oid, paths),
         MenuTarget::Drop { source, target } => drop_entries(source, target, current),
         MenuTarget::Submodule(sub) => submodule_entries(sub),
         MenuTarget::Columns(hidden) => column_entries(hidden),
@@ -687,6 +693,15 @@ fn stash_entries(oid: Oid) -> Vec<MenuEntry> {
         item("Apply", A::Stash(oid, Some(StashApplyMode::Keep))),
         item("Pop", A::Stash(oid, Some(StashApplyMode::Pop))),
         danger("Drop", A::Stash(oid, None)),
+    ]
+}
+
+/// The menu of a file of the stash with commit id `oid`.
+fn stash_file_entries(oid: Oid, paths: &[String]) -> Vec<MenuEntry> {
+    let file = |mode| MenuAction::StashFile(oid, paths.to_vec(), mode);
+    vec![
+        item("Apply this file", file(StashApplyMode::Keep)),
+        item("Pop this file", file(StashApplyMode::Pop)),
     ]
 }
 
@@ -1088,6 +1103,7 @@ impl RepoView {
                 );
             }
             MenuAction::Stash(oid, mode) => self.stash_op(oid, mode, cx),
+            MenuAction::StashFile(oid, paths, mode) => self.stash_file_op(oid, paths, mode, cx),
             MenuAction::OpenSubmodule(path) => {
                 if let Err(e) = self
                     .core

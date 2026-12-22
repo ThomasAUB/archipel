@@ -900,6 +900,43 @@ impl RepoActions {
         })
     }
 
+    /// Applies the changes the stash `stash` holds for `paths` only (a file,
+    /// both paths of a renamed one). A pop also takes them out of it: a new
+    /// stash of the others, with the same message, takes its place at the
+    /// top of the list, or none when it held nothing else.
+    pub fn stash_apply_paths(
+        &self,
+        repo: &RepoPath,
+        stash: Oid,
+        paths: &[String],
+        mode: StashApplyMode,
+    ) -> Result<(), OpError> {
+        let index = self.stash_index_of(repo, stash)?;
+        let record = self.stash_at(repo, index)?;
+        let message = record.message.clone();
+        let writer = &self.git.stash_writer;
+        let split = writer.stash_split_paths(repo, stash, paths, &message)?;
+        if mode == StashApplyMode::Keep {
+            return Ok(writer.stash_apply_commit(repo, split.taken)?);
+        }
+        let kind = match split.left {
+            Some(_) => OperationKind::StashTake,
+            None => OperationKind::StashPop,
+        };
+        let rec = Recording::new(kind, format!("Pop {} from “{message}”", named(paths)))
+            .with_refs([STASH_REF.to_owned()])
+            .with_stash(Some(record));
+        self.journal.record_stash(repo, rec, || {
+            // A conflict stops here, the stash untouched, as `git stash pop`.
+            writer.stash_apply_commit(repo, split.taken)?;
+            if let Some(left) = split.left {
+                writer.stash_store(repo, left, &message)?;
+            }
+            writer.drop_stash(repo, self.stash_index_of(repo, stash)?)?;
+            Ok(((), None))
+        })
+    }
+
     /// The message of a stash of `paths`, as Git words those given a title.
     fn path_stash_message(&self, repo: &RepoPath, paths: &[String]) -> Result<String, OpError> {
         let head = self.git.status.summary(repo)?.head;

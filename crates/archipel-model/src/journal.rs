@@ -85,6 +85,9 @@ pub enum OperationKind {
     /// Files added to an existing stash, replaced by a new one: `stash` is
     /// the former one, `worktree_snapshot` a stash of the files alone.
     StashAdd,
+    /// Files popped out of a stash, replaced by a new one of the others:
+    /// `stash` is the former one.
+    StashTake,
     /// Discarding worktree changes.
     Discard,
     /// Staging or unstaging.

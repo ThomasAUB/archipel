@@ -508,6 +508,16 @@ pub trait RefWriter: Send + Sync {
     fn reset(&self, repo: &RepoPath, target: &str, mode: ResetMode) -> Result<(), GitError>;
 }
 
+/// A stash cut in two ([`StashWriter::stash_split_paths`]), each half a
+/// stash commit made on the same commit, neither of them listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StashSplit {
+    /// The changes of the files asked for.
+    pub taken: Oid,
+    /// The other ones; `None` when there are none.
+    pub left: Option<Oid>,
+}
+
 /// Stash operations.
 pub trait StashWriter: Send + Sync {
     /// Pushes a new stash; returns `false` when there was nothing to stash.
@@ -542,6 +552,18 @@ pub trait StashWriter: Send + Sync {
     /// Takes the changes of `paths` out of the index and the worktree, once
     /// stashed: back to `HEAD`, or removed when it does not have them.
     fn stash_clear_paths(&self, repo: &RepoPath, paths: &[String]) -> Result<(), GitError>;
+    /// Cuts the stash `stash` in two: the changes of the files `paths`, and
+    /// the others. The stash list and the worktree are left alone. Refused
+    /// when it does not hold one of the files.
+    fn stash_split_paths(
+        &self,
+        repo: &RepoPath,
+        stash: Oid,
+        paths: &[String],
+        message: &str,
+    ) -> Result<StashSplit, GitError>;
+    /// Applies a stash commit, listed or not.
+    fn stash_apply_commit(&self, repo: &RepoPath, oid: Oid) -> Result<(), GitError>;
 }
 
 /// Worktree snapshots taken before destructive operations, so undo can
