@@ -24,8 +24,8 @@ use crate::ports::{
     InvalidationSink, JournalStore, LocalFilesCopier, MergeForecaster, MergeToolInfo,
     MergeToolLauncher, ProjectRegistry, ProjectSource, RefReader, RefWriter, RemoteInfo, RemoteOps,
     RemoteReader, RemoteUrlScope, RemoteWriter, RepoCreator, RepoDiscovery, StashReader,
-    StashWriter, StatsStore, StatusReader, SubmoduleReader, SubmoduleWriter, SummaryStore,
-    TagWriter, TreeReader, UiStateStore, WatchHandle, WorktreeFiles, WorktreeReader,
+    StashSplit, StashWriter, StatsStore, StatusReader, SubmoduleReader, SubmoduleWriter,
+    SummaryStore, TagWriter, TreeReader, UiStateStore, WatchHandle, WorktreeFiles, WorktreeReader,
     WorktreeSnapshots, WorktreeWriter,
 };
 use crate::project::{DiscoveredRepo, ProjectDef, ProjectLocation, RegistryEntry, ScanOptions};
@@ -850,6 +850,22 @@ impl StashWriter for FakeGit {
     }
     fn stash_clear_paths(&self, repo: &RepoPath, paths: &[String]) -> Result<(), GitError> {
         self.record("stash_clear_paths", repo, paths.join(","))
+    }
+    fn stash_split_paths(
+        &self,
+        repo: &RepoPath,
+        _stash: Oid,
+        paths: &[String],
+        _message: &str,
+    ) -> Result<StashSplit, GitError> {
+        self.record("stash_split_paths", repo, paths.join(","))?;
+        Ok(StashSplit {
+            taken: self.fresh_oid(),
+            left: Some(self.fresh_oid()),
+        })
+    }
+    fn stash_apply_commit(&self, repo: &RepoPath, oid: Oid) -> Result<(), GitError> {
+        self.record("stash_apply_commit", repo, oid.to_hex())
     }
 }
 

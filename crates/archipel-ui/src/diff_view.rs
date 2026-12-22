@@ -137,6 +137,9 @@ pub(crate) struct DiffDoc {
     pub(crate) files: Vec<FileDiff>,
     /// For a commit diff, the commits it compares.
     pub(crate) revs: Option<Revs>,
+    /// The files from this index on are of other commits (the untracked
+    /// files of a stash).
+    tail: Option<(usize, Revs)>,
     rows: Vec<DiffRow>,
     /// The unchanged lines around the hunks, when the doc shows whole
     /// files.
@@ -352,6 +355,7 @@ impl DiffDoc {
             rows,
             gaps: runs,
             // A few lines before the first change stay in sight.
+            tail: None,
             scroll_to: Mutex::new(scroll_to),
             lineno_width: max_lineno.to_string().len(),
             widest: 0,
@@ -378,6 +382,20 @@ impl DiffDoc {
     pub(crate) fn with_revs(mut self, revs: Option<Revs>) -> Self {
         self.revs = revs;
         self
+    }
+
+    /// The files from index `first` on are of the commits `revs`.
+    pub(crate) fn with_tail(mut self, first: usize, revs: Revs) -> Self {
+        self.tail = Some((first, revs));
+        self
+    }
+
+    /// The commits compared for file `file`.
+    pub(crate) fn revs_of(&self, file: usize) -> Option<Revs> {
+        match &self.tail {
+            Some((first, revs)) if file >= *first => Some(revs.clone()),
+            _ => self.revs.clone(),
+        }
     }
 
     /// The lines of `block`, with the file they belong to.

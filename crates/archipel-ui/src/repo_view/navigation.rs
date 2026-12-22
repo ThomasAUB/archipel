@@ -28,7 +28,7 @@ impl RepoView {
         let doc = match file {
             None => Arc::clone(doc),
             Some(i) => match doc.files.get(i) {
-                Some(f) => Arc::new(DiffDoc::new(vec![f.clone()]).with_revs(doc.revs.clone())),
+                Some(f) => Arc::new(DiffDoc::new(vec![f.clone()]).with_revs(doc.revs_of(i))),
                 None => return,
             },
         };

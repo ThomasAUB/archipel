@@ -45,6 +45,29 @@ impl RepoView {
         });
     }
 
+    /// Applies the changes stash `oid` holds for `paths` only, or pops them
+    /// out of it.
+    pub(super) fn stash_file_op(
+        &mut self,
+        oid: Oid,
+        paths: Vec<String>,
+        mode: StashApplyMode,
+        cx: &mut Context<Self>,
+    ) {
+        let verb = if mode == StashApplyMode::Pop {
+            self.stash_popped_from = self
+                .stash_at(oid)
+                .map(|k| self.placed()[k].entry.message.clone());
+            "Pop"
+        } else {
+            "Apply"
+        };
+        let file = paths.first().map_or("", String::as_str);
+        self.run(format!("{verb} {file} from stash"), cx, move |a, p, _| {
+            a.stash_apply_paths(p, oid, &paths, mode)
+        });
+    }
+
     /// Checks out a ref (double click on a badge or in the refs panel).
     /// A remote branch with a local counterpart checks out that local
     /// branch, fast-forwarded to the remote tip when behind; when that local

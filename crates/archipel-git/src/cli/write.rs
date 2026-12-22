@@ -5,7 +5,7 @@ use std::path::Path;
 use archipel_model::ports::{
     BranchWriter, CommitWriter, HistoryRewriter, IndexWriter, MergeToolInfo, MergeToolLauncher,
     RefReader, RefWriter, RemoteOps, RemoteReader, RemoteUrlScope, RemoteWriter, RepoCreator,
-    StashWriter, TagWriter, WorktreeSnapshots,
+    StashSplit, StashWriter, TagWriter, WorktreeSnapshots,
 };
 use archipel_model::requests::{
     CheckoutTarget, CommitMode, CommitRequest, DeleteMode, FetchRequest, ForceMode, MergeMode,
@@ -468,6 +468,21 @@ impl StashWriter for GitCli {
 
     fn stash_clear_paths(&self, repo: &RepoPath, paths: &[String]) -> Result<(), GitError> {
         self.clear_stashed_paths(repo, paths)
+    }
+
+    fn stash_split_paths(
+        &self,
+        repo: &RepoPath,
+        stash: Oid,
+        paths: &[String],
+        message: &str,
+    ) -> Result<StashSplit, GitError> {
+        self.split_path_stash(repo, stash, paths, message)
+    }
+
+    fn stash_apply_commit(&self, repo: &RepoPath, oid: Oid) -> Result<(), GitError> {
+        self.write(repo, &["stash", "apply", "-q", &oid.to_hex()])
+            .map(drop)
     }
 }
 

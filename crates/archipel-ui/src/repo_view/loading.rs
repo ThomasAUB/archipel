@@ -183,6 +183,16 @@ impl RepoView {
                 if v.stash_selected.is_some_and(|o| v.stash_at(o).is_none()) {
                     v.stash_selected = None;
                     v.details = None;
+                    // A file popped out of it: the stash of the others, now
+                    // the newest, took its place.
+                    if let Some(message) = v.stash_popped_from.take()
+                        && let Some(k) = v
+                            .placed()
+                            .iter()
+                            .position(|s| s.entry.index == 0 && s.entry.message == message)
+                    {
+                        v.select_stash(k, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -504,7 +514,7 @@ impl RepoView {
     }
 
     /// Selects stash `k`: its diff against the commit it was made on
-    /// (untracked files it holds are not shown).
+    /// and, after it, the untracked files it holds.
     pub(super) fn select_stash(&mut self, k: usize, cx: &mut Context<Self>) {
         let Some(oid) = self.placed().get(k).map(|s| s.entry.oid) else {
             return;
@@ -514,14 +524,27 @@ impl RepoView {
         self.diff_return = None;
         self.wip_selected = false;
         self.stash_selected = Some(oid);
+        self.stash_popped_from = None;
         self.open_diff = None;
         self.sync_browser(cx);
         let diffs = self.core.diff_reader();
+        let refs = self.core.repo_actions().ports().refs.clone();
         let path = self.path.clone();
         let task = cx.background_spawn(async move {
-            diffs
-                .commit_diff(&path, oid)
-                .map(|d| Arc::new(DiffDoc::new(d).with_revs(Some(Revs::span(oid, oid)))))
+            let mut files = diffs.commit_diff(&path, oid)?;
+            let compared = Some(Revs::span(oid, oid));
+            // Its third parent holds the untracked files, if any.
+            let Some(untracked) = refs.resolve(&path, &format!("{}^3", oid.to_hex()))? else {
+                return Ok::<_, archipel_model::GitError>(Arc::new(
+                    DiffDoc::new(files).with_revs(compared),
+                ));
+            };
+            let tracked = files.len();
+            files.extend(diffs.commit_diff(&path, untracked)?);
+            let doc = DiffDoc::new(files)
+                .with_revs(compared)
+                .with_tail(tracked, Revs::span(untracked, untracked));
+            Ok(Arc::new(doc))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;

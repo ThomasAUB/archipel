@@ -1,4 +1,5 @@
-//! Stashing some files only, in a new stash or on top of an existing one.
+//! Stashing some files only, in a new stash or on top of an existing one,
+//! and taking some files only out of a stash.
 //!
 //! `git stash push -- <path>` also records what other files have staged, and
 //! nothing in Git adds a file to a stash. So the stash commit is built with
@@ -8,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use archipel_model::ports::RefReader;
+use archipel_model::ports::{RefReader, StashSplit};
 use archipel_model::{GitError, Oid, RepoPath};
 
 use super::GitCli;
@@ -200,7 +201,11 @@ impl GitCli {
             index: &index,
         };
         let made = (|| {
-            let staged = build.tree(&index_base, &["--index-info"], index_info(&files, head))?;
+            let staged = build.tree(
+                &index_base,
+                &["--index-info"],
+                index_info(&files.entries, &files.tracked, head),
+            )?;
             let worktree = build.tree(
                 &worktree_base,
                 &["--add", "--remove", "--stdin"],
@@ -259,6 +264,95 @@ impl GitCli {
         run(&["clean", "-f", "-q", "--"], &mut files.untracked.iter())
     }
 
+    /// See [`archipel_model::ports::StashWriter::stash_split_paths`].
+    pub(super) fn split_path_stash(
+        &self,
+        repo: &RepoPath,
+        stash: Oid,
+        paths: &[String],
+        message: &str,
+    ) -> Result<StashSplit, GitError> {
+        let parents = self.parents(repo, stash)?;
+        let [base, staged, rest @ ..] = parents.as_slice() else {
+            return Err(refuse(format!("{} is not a stash", stash.short(8))));
+        };
+        let (base, stash_rev, staged) = (base.to_hex(), stash.to_hex(), staged.to_hex());
+        let untracked = rest.first().map(Oid::to_hex);
+        let held = self.stashed_files(repo, parents[0], stash, rest.first().copied())?;
+        if let Some(path) = paths.iter().find(|p| !held.contains(*p)) {
+            return Err(refuse(format!("{path} is not in this stash")));
+        }
+        // What gives an index the files as `tree` has them.
+        let files_in = |tree: Option<&str>| -> Result<Vec<u8>, GitError> {
+            let entries = match tree {
+                Some(tree) => self.tree_entries(repo, tree, paths)?,
+                None => Vec::new(),
+            };
+            Ok(index_info(&entries, paths, parents[0]))
+        };
+        let in_base = files_in(Some(&base))?;
+        let in_worktree = files_in(Some(&stash_rev))?;
+        let in_index = files_in(Some(&staged))?;
+        let index = GitDirs::locate(repo.as_path())?
+            .git_dir
+            .join(format!("archipel-stash-{}.index", std::process::id()));
+        let build = Build {
+            cli: self,
+            repo,
+            index: &index,
+        };
+        let info: &[&str] = &["--index-info"];
+        let split = (|| {
+            let base_tree = self.tree_of(repo, &base)?;
+            let empty = build.tree("--empty", info, Vec::new())?;
+            // The two halves of the untracked files, none when empty.
+            let (mut taken_new, mut left_new) = (None, None);
+            if let Some(u) = &untracked {
+                let taken = build.tree("--empty", info, files_in(Some(u))?)?;
+                let left = build.tree(u, info, files_in(None)?)?;
+                taken_new = Some(taken).filter(|t| *t != empty);
+                left_new = Some(left).filter(|t| *t != empty);
+            }
+            let taken = build.stash(
+                parents[0],
+                &build.tree(&base, info, in_worktree)?,
+                &build.tree(&base, info, in_index)?,
+                taken_new.as_deref(),
+                message,
+            )?;
+            let worktree = build.tree(&stash_rev, info, in_base.clone())?;
+            let index = build.tree(&staged, info, in_base)?;
+            let left = if worktree == base_tree && index == base_tree && left_new.is_none() {
+                None
+            } else {
+                let new = left_new.as_deref();
+                Some(build.stash(parents[0], &worktree, &index, new, message)?)
+            };
+            Ok(StashSplit { taken, left })
+        })();
+        let _ = std::fs::remove_file(&index);
+        split
+    }
+
+    /// The `ls-tree` records of the files `paths` in `tree`.
+    fn tree_entries(
+        &self,
+        repo: &RepoPath,
+        tree: &str,
+        paths: &[String],
+    ) -> Result<Vec<String>, GitError> {
+        let cmd = Cmd::new(
+            repo.as_path(),
+            CmdKind::Read,
+            &["ls-tree", "-r", "-z", tree, "--"],
+        )
+        .args(paths.iter().map(String::as_str));
+        let mut entries = nul_separated(&self.runner.run(cmd)?.stdout);
+        // Not what is under a folder of that name.
+        entries.retain(|e| path_of(e).is_some_and(|p| paths.iter().any(|q| q == p)));
+        Ok(entries)
+    }
+
     fn tree_of(&self, repo: &RepoPath, commit: &str) -> Result<String, GitError> {
         let rev = format!("{commit}^{{tree}}");
         let args = ["rev-parse", "--verify", "--end-of-options", &rev];
@@ -269,17 +363,17 @@ impl GitCli {
     }
 }
 
-/// `update-index --index-info` records giving an index the entries the real
-/// one has for `files`, or none.
-fn index_info(files: &Files, head: Oid) -> Vec<u8> {
-    let staged: BTreeSet<&str> = files.entries.iter().filter_map(|e| path_of(e)).collect();
-    let none = "0".repeat(head.to_hex().len());
-    let removed = files
-        .tracked
+/// `update-index --index-info` records giving an index `entries` (as
+/// `ls-files -s` or `ls-tree` list them) for `paths`, and nothing for those
+/// without one. `any`: an object of the repository, for its hash's width.
+fn index_info(entries: &[String], paths: &[String], any: Oid) -> Vec<u8> {
+    let kept: BTreeSet<&str> = entries.iter().filter_map(|e| path_of(e)).collect();
+    let none = "0".repeat(any.to_hex().len());
+    let removed = paths
         .iter()
-        .filter(|p| !staged.contains(p.as_str()))
+        .filter(|p| !kept.contains(p.as_str()))
         .map(|p| format!("0 {none}\t{p}"));
-    let records: Vec<String> = removed.chain(files.entries.iter().cloned()).collect();
+    let records: Vec<String> = removed.chain(entries.iter().cloned()).collect();
     pathspec_stdin(&records)
 }
 
@@ -309,6 +403,23 @@ impl Build<'_> {
             self.run(&args, Some(stdin))?;
         }
         self.run(&["write-tree"], None)
+    }
+
+    /// A stash made on `base` of these trees.
+    fn stash(
+        &self,
+        base: Oid,
+        worktree: &str,
+        staged: &str,
+        untracked: Option<&str>,
+        message: &str,
+    ) -> Result<Oid, GitError> {
+        let staged = self.commit(staged, &[base], &format!("index {message}"))?;
+        let mut parents = vec![base, staged];
+        if let Some(tree) = untracked {
+            parents.push(self.commit(tree, &[], &format!("untracked files {message}"))?);
+        }
+        self.commit(worktree, &parents, message)
     }
 
     fn commit(&self, tree: &str, parents: &[Oid], message: &str) -> Result<Oid, GitError> {
