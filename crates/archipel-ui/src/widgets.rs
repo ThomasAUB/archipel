@@ -15,7 +15,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window, anchored, deferred, div, px, svg,
 };
 
-use crate::theme::{color, radius, text_size, ui_font};
+use crate::theme::{color, radius, repo_surface, row_height, text_size, ui_font};
 
 #[cfg(test)]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -657,6 +657,47 @@ pub enum Pane {
 /// to every such listener in the window, wherever the pointer is, so each
 /// row must ignore the panes it does not hold.
 pub struct PaneDrag(pub Pane);
+
+/// The button collapsing a left pane to its [`collapsed_strip`].
+pub fn collapse_button(id: &'static str, tooltip: &'static str, cx: &App) -> Stateful<Div> {
+    let hover = color(cx, T::BgHover);
+    div()
+        .id(id)
+        .flex_none()
+        .px_1p5()
+        .rounded(radius(cx))
+        .border_1()
+        .border_color(color(cx, T::Border))
+        .bg(color(cx, T::BgElevated))
+        .cursor_pointer()
+        .text_sm()
+        .line_height(px(14.0))
+        .text_color(color(cx, T::FgDefault))
+        .hover(move |s| s.bg(hover))
+        .child("◂")
+        .tooltip(move |_, cx| TextTooltip::view(&[tooltip.into()], cx))
+}
+
+/// A collapsed left pane: a thin strip, to expand it on a click.
+pub fn collapsed_strip(id: &'static str, tooltip: &'static str, cx: &App) -> Stateful<Div> {
+    let hover = color(cx, T::BgHover);
+    div()
+        .id(id)
+        .w(px(22.0))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_center()
+        .bg(repo_surface(cx))
+        .border_r_1()
+        .border_color(color(cx, T::BorderSubtle))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .text_sm()
+        .text_color(color(cx, T::FgDefault))
+        .child(div().h(row_height(cx)).flex().items_center().child("▸"))
+        .tooltip(move |_, cx| TextTooltip::view(&[tooltip.into()], cx))
+}
 
 /// Narrowest a pane, or the space left beside it, gets.
 const MIN_PANE: f32 = 120.0;
