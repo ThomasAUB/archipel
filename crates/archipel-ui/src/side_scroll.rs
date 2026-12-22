@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, DispatchPhase, Div, EntityId, HitboxBehavior, Pixels, ScrollEvent,
+    AnyElement, App, DispatchPhase, Div, EntityId, HitboxBehavior, Pixels, Point, ScrollEvent,
     ScrollHandle, SharedString, Window, canvas, div, point, px,
 };
 
@@ -50,6 +50,29 @@ pub(crate) fn shifted(shift: Pixels, text: Div) -> Div {
         .min_w_0()
         .overflow_hidden()
         .child(text.flex().items_center().ml(shift))
+}
+
+/// A layer over a list, to be its later sibling, that hears the wheel before
+/// it does: `on` gets how far it turned and says whether it used it, the
+/// list then not hearing it.
+pub(crate) fn hear_wheel(
+    on: impl Fn(Point<Pixels>, &mut App) -> bool + 'static,
+) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && hitbox.should_handle_scroll(window)
+                    && on(e.delta.pixel_delta(window.line_height()), cx)
+                {
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 /// `body`, a list whose rows' text `scroll` shifts, with what scrolls it:
@@ -100,31 +123,19 @@ pub(crate) fn side_scroll(
     });
     let wheel = {
         let handle = handle.clone();
-        // Over the list, to hear the wheel before it does: it would scroll
-        // up and down for a sideways wheel.
-        canvas(
-            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-            move |_, hitbox, window, _| {
-                window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
-                        return;
-                    }
-                    let delta = e.delta.pixel_delta(window.line_height());
-                    if delta.x.abs() <= delta.y.abs() {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    let at = handle.offset();
-                    let x = scrolled(at.x, delta.x, handle.max_offset().x);
-                    if x != at.x {
-                        handle.set_offset(point(x, at.y));
-                        cx.notify(view);
-                    }
-                });
-            },
-        )
-        .absolute()
-        .size_full()
+        // The list would scroll up and down for a sideways wheel.
+        hear_wheel(move |delta, cx| {
+            if delta.x.abs() <= delta.y.abs() {
+                return false;
+            }
+            let at = handle.offset();
+            let x = scrolled(at.x, delta.x, handle.max_offset().x);
+            if x != at.x {
+                handle.set_offset(point(x, at.y));
+                cx.notify(view);
+            }
+            true
+        })
     };
     div()
         .id(id)

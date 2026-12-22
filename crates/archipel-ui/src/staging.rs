@@ -128,6 +128,8 @@ pub struct Panel {
     /// Diffs wrap long lines at the view's width instead of scrolling
     /// sideways.
     pub(crate) wrap: bool,
+    /// The merge view's Ours and Theirs scroll up and down together.
+    pub(crate) sync_scroll: bool,
     /// The find bar of the open diff (`Ctrl+F`), while open: its query.
     pub(crate) find: Option<Entity<InputState>>,
     /// The whole-file version of the open diff: the diff it is read for,
@@ -215,6 +217,7 @@ impl Panel {
             full_file: false,
             split: false,
             wrap: false,
+            sync_scroll: true,
             find: None,
             full: None,
             ignore: None,
