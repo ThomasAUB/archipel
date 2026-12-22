@@ -50,6 +50,7 @@ use crate::file_edit::{self, LineEnding};
 use crate::image_view::compare::{self, ImageDiff, is_image};
 use crate::image_view::image_format;
 use crate::merge_view;
+use crate::side_scroll::{SideScroll, shifted, side_scroll};
 use crate::staging::{Staging, arm_discard};
 use crate::syntax::{self, LineHighlighter, Spans};
 use crate::theme::{code_row_height, color, mono_font};
@@ -64,7 +65,7 @@ mod select;
 mod split;
 
 use select::{Caret, TextSelection};
-use split::{Half, Split, SplitRow};
+use split::{Cell, Half, Split, SplitRow};
 
 /// Rows kept above the line double-clicked to edit, when its diff shows
 /// again.
@@ -592,7 +593,7 @@ fn run_part<V: Staging>(
 }
 
 /// Columns `text` takes in the monospace font, a tab counted as 4.
-fn text_columns(text: &str) -> usize {
+pub(crate) fn text_columns(text: &str) -> usize {
     text.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
 }
 
@@ -602,8 +603,8 @@ fn text_columns(text: &str) -> usize {
 /// outside. Lines longer than the view scroll horizontally (the list is as
 /// wide as its longest line), or with `wrap` wrap at its width, each row as
 /// tall as its line. With `split`, the old side shows on the left and the
-/// new one on the right (see [`split`]): each side gives way to the other,
-/// cutting long lines unless they wrap.
+/// new one on the right (see [`split`]), the text of both scrolling
+/// sideways together unless it wraps.
 pub(crate) fn diff_list<V: Staging>(
     id: SharedString,
     doc: Arc<DiffDoc>,
@@ -621,13 +622,23 @@ pub(crate) fn diff_list<V: Staging>(
     let scroll_id = SharedString::from(format!("{id}-scroll"));
     let rows_doc = doc.clone();
     let widest = doc.widest;
+    let sides = (split && !wrap).then(SideScroll::default);
+    let rows_sides = sides.clone();
     let rows = if wrap {
         let view = cx.entity();
         Rows::Wrapped(Box::new(move |i, _window, cx| {
             view.update(cx, |this, cx| {
                 let armed = this.panel().armed().map(str::to_owned);
-                render_item(&doc, i, split, side, armed.as_deref(), true, cx)
-                    .unwrap_or_else(|| div().into_any_element())
+                render_item(
+                    &doc,
+                    i,
+                    split.then(|| px(0.0)),
+                    side,
+                    armed.as_deref(),
+                    true,
+                    cx,
+                )
+                .unwrap_or_else(|| div().into_any_element())
             })
         }))
     } else {
@@ -636,12 +647,14 @@ pub(crate) fn diff_list<V: Staging>(
             count,
             cx.processor(move |this: &mut V, range: Range<usize>, _window, cx| {
                 let armed = this.panel().armed().map(str::to_owned);
+                let shift = rows_sides.as_ref().map(SideScroll::shift);
                 range
-                    .filter_map(|i| render_item(&doc, i, split, side, armed.as_deref(), false, cx))
+                    .filter_map(|i| render_item(&doc, i, shift, side, armed.as_deref(), false, cx))
                     .collect()
             }),
         );
-        // Split, each side cuts its lines: the list keeps the view's width.
+        // Split, the text scrolls within each side: the list keeps the
+        // view's width.
         Rows::Uniform(Box::new(if split {
             list
         } else {
@@ -650,31 +663,34 @@ pub(crate) fn diff_list<V: Staging>(
         }))
     };
     SelectableList {
+        side_id: SharedString::from(format!("{scroll_id}-sides")),
         scroll_id,
         rows,
         scroll: scroll.cloned(),
         doc: rows_doc,
         view: cx.entity_id(),
         split,
+        sides,
+        actions: side.map_or(0, |side| PartAction::for_side(side).len()),
     }
     .into_any_element()
 }
 
-/// Item `i` of a diff's list: the doc's row `i`, or with `split` its split
-/// row `i`; `None` past the end.
+/// Item `i` of a diff's list: the doc's row `i`, or with `split` (how far
+/// both sides are scrolled sideways) its split row `i`; `None` past the end.
 fn render_item<V: Staging>(
     doc: &Arc<DiffDoc>,
     i: usize,
-    split: bool,
+    split: Option<Pixels>,
     side: Option<DiffSide>,
     armed: Option<&str>,
     wrap: bool,
     cx: &mut Context<V>,
 ) -> Option<AnyElement> {
-    if !split {
+    let Some(shift) = split else {
         let row = *doc.rows.get(i)?;
         return Some(render_diff_row(doc, i, row, side, armed, wrap, None, cx));
-    }
+    };
     match *doc.split().rows.get(i)? {
         SplitRow::Across(r) => Some(render_diff_row(
             doc,
@@ -697,7 +713,7 @@ fn render_item<V: Staging>(
                         side,
                         armed,
                         wrap,
-                        Some(half),
+                        Some(Cell { half, shift }),
                         cx,
                     )),
                     // No line on this side: a blank, in the gutter's color.
@@ -742,6 +758,7 @@ enum Scroller {
 #[derive(IntoElement)]
 struct SelectableList {
     scroll_id: SharedString,
+    side_id: SharedString,
     rows: Rows,
     scroll: Option<UniformListScrollHandle>,
     doc: Arc<DiffDoc>,
@@ -749,6 +766,11 @@ struct SelectableList {
     view: EntityId,
     /// The list shows the split rows (see [`split`]), not the doc's.
     split: bool,
+    /// What scrolls both sides of a split diff sideways, its lines not
+    /// wrapped.
+    sides: Option<SideScroll>,
+    /// How many buttons the gutters have room for.
+    actions: usize,
 }
 
 impl RenderOnce for SelectableList {
@@ -806,43 +828,17 @@ impl RenderOnce for SelectableList {
                 (body, Scroller::Wrapped(state))
             }
         };
+        let body = match self.sides {
+            Some(sides) => {
+                let ruler = split::ruler(&doc, self.actions, cx);
+                side_scroll(self.side_id, body, ruler, &sides, view, window, cx)
+            }
+            None => body,
+        };
         let menu = doc
             .menu()
             .map(|(at, row)| render_menu(&doc, at, row, view, cx));
-        let edges = {
-            let (doc, handle) = (doc.clone(), scroller);
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, cx| {
-                    if !doc.text_selection().dragging {
-                        return;
-                    }
-                    let row_h = code_row_height(cx);
-                    let moved = doc.clone();
-                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-                        if phase != DispatchPhase::Bubble {
-                            return;
-                        }
-                        if e.pressed_button != Some(MouseButton::Left) {
-                            moved.release(); // released out of the window
-                            cx.notify(view);
-                        } else if !split
-                            && drag_past_edge(&moved, &handle, bounds, row_h, e.position)
-                        {
-                            cx.notify(view);
-                        }
-                    });
-                    window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
-                            doc.release();
-                            cx.notify(view);
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .size_full()
-        };
+        let edges = drag_edges(doc.clone(), scroller, split, view);
         div()
             .relative()
             .flex_1()
@@ -854,6 +850,46 @@ impl RenderOnce for SelectableList {
             .child(edges)
             .children(menu)
     }
+}
+
+/// What a drag selecting text needs while it leaves the list: its moves
+/// past the edges scroll the list (not a `split` one), and the button's
+/// release is heard anywhere.
+fn drag_edges(
+    doc: Arc<DiffDoc>,
+    handle: Scroller,
+    split: bool,
+    view: EntityId,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| {
+            if !doc.text_selection().dragging {
+                return;
+            }
+            let row_h = code_row_height(cx);
+            let moved = doc.clone();
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                if e.pressed_button != Some(MouseButton::Left) {
+                    moved.release(); // released out of the window
+                    cx.notify(view);
+                } else if !split && drag_past_edge(&moved, &handle, bounds, row_h, e.position) {
+                    cx.notify(view);
+                }
+            });
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                    doc.release();
+                    cx.notify(view);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 /// The scroll state of the wrapped list kept under `id`, for `doc` shown
@@ -1112,8 +1148,8 @@ pub(crate) fn on_key<V: Staging>(
 }
 
 /// Renders one row of a flattened diff: one line high, or with `wrap` a
-/// line's row as tall as its wrapped line; a line on one `half` of a split
-/// diff numbers it on that side only.
+/// line's row as tall as its wrapped line; a line in a `cell` of a split
+/// diff is numbered for that side only.
 #[allow(clippy::too_many_arguments)] // the row and how it is shown
 fn render_diff_row<V: Staging>(
     doc: &Arc<DiffDoc>,
@@ -1122,7 +1158,7 @@ fn render_diff_row<V: Staging>(
     side: Option<DiffSide>,
     armed: Option<&str>,
     wrap: bool,
-    half: Option<Half>,
+    cell: Option<Cell>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let base = div()
@@ -1158,7 +1194,7 @@ fn render_diff_row<V: Staging>(
             .into_any_element(),
         DiffRow::Hunk(f, h) => render_hunk_header(base, doc, index, (f, h), side, armed, cx),
         DiffRow::Line(..) | DiffRow::Gap(..) => {
-            render_line_row(doc, index, row, side, armed, wrap, half, cx)
+            render_line_row(doc, index, row, side, armed, wrap, cell, cx)
         }
     }
 }
@@ -1166,6 +1202,17 @@ fn render_diff_row<V: Staging>(
 /// The key a line's Discard button arms.
 fn line_arm_key(doc: &DiffDoc, (f, h, l): (usize, usize, usize)) -> String {
     format!("\0line-{}-{h}-{l}", doc.files[f].display_path())
+}
+
+/// The room of `count` buttons at the start of a line's gutter.
+#[allow(clippy::cast_precision_loss)] // one or two buttons
+fn actions_slot(count: usize) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.0))
+        .w(px(18.0 * count as f32))
 }
 
 /// The buttons of a working-copy line, at the start of its gutter: one
@@ -1183,13 +1230,7 @@ fn line_actions<V: Staging>(
     cx: &mut Context<V>,
 ) -> Div {
     let actions = PartAction::for_side(side);
-    #[allow(clippy::cast_precision_loss)] // one or two buttons
-    let slot = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(2.0))
-        .w(px(18.0 * actions.len() as f32));
+    let slot = actions_slot(actions.len());
     let Some(target @ (f, h, l)) = target else {
         return slot;
     };
@@ -1238,7 +1279,7 @@ fn render_line_row<V: Staging>(
     side: Option<DiffSide>,
     armed: Option<&str>,
     wrap: bool,
-    half: Option<Half>,
+    cell: Option<Cell>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let (block, l) = match row {
@@ -1264,7 +1305,7 @@ fn render_line_row<V: Staging>(
         .on_row(index, doc.row_text(index).len());
     let marks = doc.find_marks(index);
     // An unchanged line shows on both halves of a split diff.
-    let group = SharedString::from(match half {
+    let group = SharedString::from(match cell.map(|c| c.half) {
         None => format!("diff-line-{index}"),
         Some(Half::Old) => format!("diff-line-{index}-old"),
         Some(Half::New) => format!("diff-line-{index}-new"),
@@ -1282,7 +1323,7 @@ fn render_line_row<V: Staging>(
         &marks,
         actions,
         wrap,
-        half,
+        cell,
         cx,
     );
     // A commit's diff edits the file as it is in the working copy.
@@ -1442,8 +1483,9 @@ fn text_handlers<V: Staging>(
 /// its line break is) drawn over them, and the text's layout. A
 /// `selected` line has its gutter in the accent color. The gutter starts
 /// with `actions`, a working-copy line's buttons. With `wrap` the text
-/// wraps at the row's width, the row growing as tall as it. On one `half`
-/// of a split diff, the gutter has that side's line number only.
+/// wraps at the row's width, the row growing as tall as it. In a `cell` of a
+/// split diff, the gutter has that side's line number only, and stays while
+/// the text is scrolled sideways.
 #[allow(clippy::too_many_arguments)] // a line and its marks
 fn diff_line_row(
     line: &DiffLine,
@@ -1454,7 +1496,7 @@ fn diff_line_row(
     marks: &[(Range<usize>, bool)],
     actions: Option<Div>,
     wrap: bool,
-    half: Option<Half>,
+    cell: Option<Cell>,
     cx: &App,
 ) -> (Div, TextLayout) {
     let row_h = code_row_height(cx);
@@ -1466,14 +1508,11 @@ fn diff_line_row(
         // Wrapped, the gutter stretches down along the line.
         .when(!wrap, |row| row.h(row_h).items_center().whitespace_nowrap())
         .overflow_hidden();
-    let (marker, marker_fg, bg) = match line.origin {
-        LineOrigin::Added => ("+", T::DiffAddFg, Some(color(cx, T::DiffAddBg))),
-        LineOrigin::Removed => ("-", T::DiffDelFg, Some(color(cx, T::DiffDelBg))),
-        LineOrigin::Context => (" ", T::FgSubtle, None),
+    let bg = match line.origin {
+        LineOrigin::Added => Some(color(cx, T::DiffAddBg)),
+        LineOrigin::Removed => Some(color(cx, T::DiffDelBg)),
+        LineOrigin::Context => None,
     };
-    // The font is monospace, so padding aligns the gutter.
-    let width = lineno_width;
-    let number = |n: Option<u32>| n.map_or_else(String::new, |n| n.to_string());
     // Over the syntax and diff colors, in light and dark themes alike.
     let sel_bg = color(cx, T::Accent).opacity(0.35);
     // The find bar's matches must stand out over the syntax and diff
@@ -1512,60 +1551,91 @@ fn diff_line_row(
             }),
     );
     let layout = styled.layout().clone();
-    // Gutter (line numbers and marker) sits apart from the file's text,
-    // on the panel color behind a separator: the marker must not read as
-    // part of the line.
     let row = base
         .font_family(mono_font(cx))
         .text_xs()
         .when_some(bg, gpui_kit::Styled::bg)
-        .child(
-            div()
-                .flex_none()
-                .when(!wrap, |gutter| gutter.h_full().items_center())
-                .flex()
-                .whitespace_nowrap()
-                .gap_2()
-                .px_2()
-                .bg(color(cx, if selected { T::Accent } else { T::BgPanel }))
-                .border_r_1()
-                .border_color(color(cx, T::BorderSubtle))
-                .text_color(color(cx, if selected { T::AccentFg } else { T::FgSubtle }))
-                .children(actions)
-                .child(match half {
-                    None => format!(
-                        "{:>width$} {:>width$}",
-                        number(line.old_lineno),
-                        number(line.new_lineno)
-                    ),
-                    Some(Half::Old) => format!("{:>width$}", number(line.old_lineno)),
-                    Some(Half::New) => format!("{:>width$}", number(line.new_lineno)),
-                })
-                .child(
-                    div()
-                        .text_color(color(cx, if selected { T::AccentFg } else { marker_fg }))
-                        .child(marker),
-                ),
-        )
-        // Wrapped, the text gives way to the row's width (the line-break
-        // mark still follows it).
-        .child(
-            div()
-                .pl_2()
-                .when(wrap, Styled::min_w_0)
-                .cursor_text()
-                .child(styled),
-        )
-        .when(text.is_some_and(|(_, line_break)| line_break), |row| {
-            row.child(
-                div()
-                    .flex_none()
-                    .w(px(6.0))
-                    .h(code_row_height(cx) * 0.7)
-                    .bg(sel_bg),
-            )
-        });
+        .child(line_gutter(
+            line,
+            lineno_width,
+            selected,
+            actions,
+            wrap,
+            cell.map(|c| c.half),
+            cx,
+        ));
+    // Wrapped, the text gives way to the row's width (the line-break mark
+    // still follows it).
+    let text_part = div()
+        .pl_2()
+        .when(wrap, Styled::min_w_0)
+        .cursor_text()
+        .child(styled);
+    let break_mark = text.is_some_and(|(_, line_break)| line_break).then(|| {
+        div()
+            .flex_none()
+            .w(px(6.0))
+            .h(code_row_height(cx) * 0.7)
+            .bg(sel_bg)
+    });
+    let row = match cell {
+        // Scrolled sideways, the text goes under the gutter.
+        Some(cell) if !wrap => row.child(shifted(
+            cell.shift,
+            div().child(text_part.flex_none()).children(break_mark),
+        )),
+        _ => row.child(text_part).children(break_mark),
+    };
     (row, layout)
+}
+
+/// A diff line's gutter: its `actions`, line numbers (on one `half` of a
+/// split diff, that side's only) and marker. It sits apart from the file's
+/// text, on the panel color behind a separator: the marker must not read as
+/// part of the line.
+fn line_gutter(
+    line: &DiffLine,
+    lineno_width: usize,
+    selected: bool,
+    actions: Option<Div>,
+    wrap: bool,
+    half: Option<Half>,
+    cx: &App,
+) -> Div {
+    let (marker, marker_fg) = match line.origin {
+        LineOrigin::Added => ("+", T::DiffAddFg),
+        LineOrigin::Removed => ("-", T::DiffDelFg),
+        LineOrigin::Context => (" ", T::FgSubtle),
+    };
+    // The font is monospace, so padding aligns the gutter.
+    let width = lineno_width;
+    let number = |n: Option<u32>| n.map_or_else(String::new, |n| n.to_string());
+    div()
+        .flex_none()
+        .when(!wrap, |gutter| gutter.h_full().items_center())
+        .flex()
+        .whitespace_nowrap()
+        .gap_2()
+        .px_2()
+        .bg(color(cx, if selected { T::Accent } else { T::BgPanel }))
+        .border_r_1()
+        .border_color(color(cx, T::BorderSubtle))
+        .text_color(color(cx, if selected { T::AccentFg } else { T::FgSubtle }))
+        .children(actions)
+        .child(match half {
+            None => format!(
+                "{:>width$} {:>width$}",
+                number(line.old_lineno),
+                number(line.new_lineno)
+            ),
+            Some(Half::Old) => format!("{:>width$}", number(line.old_lineno)),
+            Some(Half::New) => format!("{:>width$}", number(line.new_lineno)),
+        })
+        .child(
+            div()
+                .text_color(color(cx, if selected { T::AccentFg } else { marker_fg }))
+                .child(marker),
+        )
 }
 
 /// An open diff with its header (title, note, keys), in place of the
@@ -1578,7 +1648,7 @@ pub(crate) fn render_open<V: Staging>(
     side: Option<DiffSide>,
     doc: Option<Arc<DiffDoc>>,
     extra: Option<AnyElement>,
-    window: &gpui_kit::Window,
+    window: &mut gpui_kit::Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
     // A conflicted working-copy file opens in the merge view instead.

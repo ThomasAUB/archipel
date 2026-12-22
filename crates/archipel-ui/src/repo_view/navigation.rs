@@ -470,7 +470,7 @@ impl RepoView {
     /// diff (hunks stage / unstage on the working copy).
     pub(super) fn render_open_diff(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (title, note, side, doc) = match &self.open_diff {

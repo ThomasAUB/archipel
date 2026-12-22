@@ -51,6 +51,7 @@ mod publish_dialog;
 mod quick_edit;
 mod release_dialog;
 mod repo_view;
+mod side_scroll;
 mod staging;
 mod startup;
 mod stats_panel;

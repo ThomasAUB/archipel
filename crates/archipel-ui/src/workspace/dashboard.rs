@@ -419,7 +419,7 @@ impl Workspace {
     #[allow(clippy::too_many_lines)] // declarative element tree
     pub(super) fn render_dashboard(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.core.project().is_none() {

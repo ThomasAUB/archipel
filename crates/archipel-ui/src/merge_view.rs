@@ -38,7 +38,9 @@ use gpui_kit::{
     StyledText, Subscription, UniformListScrollHandle, Window, div, uniform_list,
 };
 
+use crate::diff_view::text_columns;
 use crate::file_edit::{editable_text, file_bytes, language_of};
+use crate::side_scroll::{Ruler, SideScroll, shifted, side_scroll};
 use crate::staging::{Staging, small};
 use crate::syntax::{self, LineHighlighter, Spans};
 use crate::theme::{color, mono_font, row_height};
@@ -76,6 +78,19 @@ struct PaneRow {
     first: bool,
 }
 
+/// What the row of a side with no line in a conflict says.
+const PLACEHOLDER: &str = "no line on this side: click to remove the other side's";
+
+impl PaneRow {
+    /// The text the row shows.
+    fn shown(&self) -> &str {
+        match self.at {
+            Some((_, None)) => PLACEHOLDER,
+            _ => &self.text,
+        }
+    }
+}
+
 /// A side, line by line, its conflicting lines pickable.
 struct Pane {
     rows: Arc<Vec<PaneRow>>,
@@ -85,6 +100,9 @@ struct Pane {
     colors: Arc<OnceLock<Vec<Spans>>>,
     /// Per conflict, its first row.
     starts: Vec<usize>,
+    /// The row with the longest line: how far the text scrolls sideways.
+    widest: usize,
+    sides: SideScroll,
     scroll: UniformListScrollHandle,
 }
 
@@ -316,6 +334,8 @@ fn build<V: Staging>(
         EditorState::new(window, cx)
             .language(language.clone())
             .line_number(true)
+            // Long lines scroll sideways, as in the sides' panes.
+            .soft_wrap(false)
             .default_value(original.clone())
     });
     let result_marks = result.update(cx, |e, cx| {
@@ -454,7 +474,12 @@ fn pane(original: &str, conflicts: &[Conflict], side: Side) -> Pane {
         placeholders(&mut rows, &mut starts, next);
         next += 1;
     }
+    let widest = (0..rows.len())
+        .max_by_key(|&i| text_columns(rows[i].shown()))
+        .unwrap_or(0);
     Pane {
+        widest,
+        sides: SideScroll::owned(),
         rows: Arc::new(rows),
         colors: Arc::default(),
         starts,
@@ -948,7 +973,7 @@ fn settle_save<V: Staging>(v: &mut V) {
 pub(crate) fn render<V: Staging>(
     v: &mut V,
     file: &str,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
     settle_save(v);
@@ -960,7 +985,7 @@ pub(crate) fn render<V: Staging>(
         None => note("Loading the conflict…", cx).into_any_element(),
         Some(Loaded::Failed(reason)) => note(reason.clone(), cx).into_any_element(),
         Some(Loaded::Whole(_)) => render_whole(v, cx),
-        Some(Loaded::Text(_)) => render_text(v, cx),
+        Some(Loaded::Text(_)) => render_text(v, window, cx),
     };
     div()
         .id(SharedString::from(format!("merge-{file}")))
@@ -1219,6 +1244,7 @@ fn render_pane_row<V: Staging>(
     cx: &mut Context<V>,
 ) -> AnyElement {
     let gutter = color(cx, T::BgPanel);
+    let shift = t.pane(side).sides.shift();
     let base = div()
         .id(SharedString::from(format!("merge-{side:?}-{index}")))
         .w_full()
@@ -1268,7 +1294,10 @@ fn render_pane_row<V: Staging>(
                     .text_color(color(cx, T::FgSubtle))
                     .child(number),
             )
-            .child(div().pl_2().child(text(row, cx)))
+            .child(shifted(
+                shift,
+                div().child(div().flex_none().pl_2().child(text(row, cx))),
+            ))
             .into_any_element();
     };
     let Some(chunk) = t.chunks.get(k) else {
@@ -1316,13 +1345,13 @@ fn render_pane_row<V: Staging>(
             }))
     });
     let content = match line {
-        Some(_) => div().pl_2().child(text(row, cx)).into_any_element(),
+        Some(_) => div().flex_none().pl_2().child(text(row, cx)),
         None => div()
+            .flex_none()
             .pl_2()
             .italic()
             .text_color(color(cx, T::FgSubtle))
-            .child("no line on this side: click to remove the other side's")
-            .into_any_element(),
+            .child(PLACEHOLDER),
     };
     base.bg(tint)
         .cursor_pointer()
@@ -1355,7 +1384,7 @@ fn render_pane_row<V: Staging>(
                 .text_color(color(cx, if picked { T::AccentText } else { T::FgSubtle }))
                 .child(number),
         )
-        .child(content)
+        .child(shifted(shift, div().child(content)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(
@@ -1375,8 +1404,14 @@ fn render_pane_row<V: Staging>(
         .into_any_element()
 }
 
-/// A side's pane, virtualized.
-fn render_pane<V: Staging>(side: Side, t: &TextMerge, cx: &mut Context<V>) -> AnyElement {
+/// A side's pane, virtualized; lines longer than it scroll sideways, the
+/// checkboxes and line numbers staying in place.
+fn render_pane<V: Staging>(
+    side: Side,
+    t: &TextMerge,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> AnyElement {
     let pane = t.pane(side);
     let rows = pane.rows.clone();
     let list = uniform_list(
@@ -1391,13 +1426,32 @@ fn render_pane<V: Staging>(side: Side, t: &TextMerge, cx: &mut Context<V>) -> An
                 .collect()
         }),
     );
-    scroll_list(SharedString::from(format!("merge-scroll-{side:?}")), list)
+    let body = scroll_list(SharedString::from(format!("merge-scroll-{side:?}")), list)
         .handle(&pane.scroll)
-        .into_any_element()
+        .into_any_element();
+    let ruler = pane.rows.get(pane.widest).map(|row| Ruler {
+        room: div().w_full(),
+        // The checkboxes and line numbers.
+        gutter: div()
+            .flex_none()
+            .flex()
+            .child(div().w_10())
+            .child(div().w_16()),
+        text: row.shown().to_owned().into(),
+    });
+    side_scroll(
+        SharedString::from(format!("merge-sides-{side:?}")),
+        body,
+        ruler,
+        &pane.sides,
+        cx.entity_id(),
+        window,
+        cx,
+    )
 }
 
 /// The panes of both sides over the result, under the conflict toolbar.
-fn render_text<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
+fn render_text<V: Staging>(v: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
     let toolbar = render_toolbar(v, cx);
     let Some(t) = text_mut(v) else {
         return div().into_any_element();
@@ -1405,8 +1459,8 @@ fn render_text<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
     let labels = t.labels.clone();
     let result = t.result.clone();
     let (ours, theirs) = (
-        render_pane(Side::Ours, t, cx),
-        render_pane(Side::Theirs, t, cx),
+        render_pane(Side::Ours, t, window, cx),
+        render_pane(Side::Theirs, t, window, cx),
     );
     let title = |title: String, hint: &'static str, cx: &App| {
         div()
@@ -1581,6 +1635,8 @@ mod tests {
             ]
         );
         assert_eq!(theirs.starts, [1, 3]);
+        // The placeholder counts for what it says.
+        assert_eq!(theirs.widest, 1);
         // Highlighting gives a row its colors, a placeholder none.
         let colors = highlight("x.rs", &theirs.rows);
         assert_eq!(colors.len(), theirs.rows.len());
