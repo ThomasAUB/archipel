@@ -43,7 +43,7 @@ use crate::theme::{color, row_height};
 use crate::widgets::{
     ClickIf as _, Slot as _, TextTooltip, button, check, check_menu_item, context_menu,
     icon_button, icon_text_button, list_row, popup_at, primary_button, section, steady_button,
-    steady_icon_button,
+    steady_icon_button, subject_input,
 };
 use crate::workspace::RunAction;
 
@@ -184,8 +184,9 @@ impl Panel {
                         v.panel().body.update(cx, |b, cx| b.focus(window, cx));
                     }
                     InputEvent::PressEnter { .. } => commit(v, false, window, cx),
-                    // The chips and the lint line follow the message.
-                    InputEvent::Change if v.panel().conventional.enabled() => cx.notify(),
+                    // The characters left, the chips and the lint line follow
+                    // the message.
+                    InputEvent::Change => cx.notify(),
                     _ => {}
                 },
             ),
@@ -1665,7 +1666,7 @@ fn commit_box<V: Staging>(v: &mut V, amend: bool, cx: &mut Context<V>) -> AnyEle
             }
         }))
         .child(chips)
-        .child(Input::new(&subject))
+        .child(subject_input(&subject, cx))
         .child(Textarea::new(&body))
         .children(lint)
         .child(

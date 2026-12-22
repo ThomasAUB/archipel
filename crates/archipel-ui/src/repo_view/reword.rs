@@ -5,14 +5,14 @@
 
 use archipel_model::Oid;
 use archipel_theme::ColorToken as T;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, KeyDownEvent, Subscription, Window, div};
 
 use crate::keys::fixed_label;
 use crate::staging::{join_message, split_message};
 use crate::theme::color;
-use crate::widgets::{SHORT_OID, button, primary_button};
+use crate::widgets::{SHORT_OID, button, primary_button, subject_input};
 
 use super::RepoView;
 
@@ -81,6 +81,8 @@ impl RepoView {
                     }
                 }
                 InputEvent::PressEnter { .. } => v.submit_reword(window, cx),
+                // The characters left follow the summary.
+                InputEvent::Change => cx.notify(),
                 _ => {}
             },
         );
@@ -144,7 +146,7 @@ impl RepoView {
                         v.submit_reword(window, cx);
                     }
                 }))
-                .child(Input::new(&edit.subject))
+                .child(subject_input(&edit.subject, cx))
                 .child(Textarea::new(&edit.body))
                 .child(
                     div()
