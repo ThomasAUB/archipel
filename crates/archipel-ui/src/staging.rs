@@ -33,6 +33,7 @@ use crate::armed::Armed;
 use crate::conventional::{self, Conventional};
 use crate::diff_view::DiffDoc;
 use crate::file_edit::FileEdit;
+use crate::file_menu::{self, FileMenu};
 use crate::forge_panel::ForgeTab;
 use crate::ignore::{self, IgnoreDialog};
 use crate::image_view::compare::ImageDiff;
@@ -148,6 +149,8 @@ pub struct Panel {
     /// Right-click on Push: the remotes to push the current branch to,
     /// picked in a menu.
     push_menu: Option<PushMenu>,
+    /// The right-click menu of a file, while open.
+    pub(crate) file_menu: Option<FileMenu>,
     /// The Conventional Commits helper of the commit box.
     pub(crate) conventional: Conventional,
     _subscriptions: [Subscription; 3],
@@ -224,6 +227,7 @@ impl Panel {
             force_push: Armed::default(),
             push_choice: None,
             push_menu: None,
+            file_menu: None,
             conventional: Conventional::default(),
             _subscriptions: subscriptions,
         }
@@ -1372,6 +1376,7 @@ fn render_panel<V: Staging>(
         .overflow_hidden()
         .child(top)
         .child(render_files(v, cx))
+        .children(file_menu::render(v, cx))
         .into_any_element()
 }
 
@@ -1523,6 +1528,7 @@ fn file_row<V: Staging>(
     };
     let (p1, p2, p3, p4) = (path.clone(), path.clone(), path.clone(), path.clone());
     let tracked = matches!(c.state, FileState::Tracked { .. });
+    let change = c.clone();
     let stageable = side == DiffSide::Unstaged && c.state != FileState::Conflicted;
     let is_open = open.is_some_and(|(f, s)| *f == path && *s == side);
     let (action, icon) = if side == DiffSide::Staged {
@@ -1556,6 +1562,13 @@ fn file_row<V: Staging>(
             v.click_file(p1.clone(), side, window, cx);
         }
     }))
+    .on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |v: &mut V, e: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            file_menu::open(v, &change, e.position, cx);
+        }),
+    )
     .child(
         div()
             .w(px(14.0))

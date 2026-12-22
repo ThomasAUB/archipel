@@ -31,6 +31,8 @@ pub struct Recording {
     /// Snapshot only these worktree paths first (discard); takes precedence
     /// over `snapshot_worktree`.
     pub snapshot_paths: Vec<String>,
+    /// A snapshot already taken of what the operation changes.
+    pub snapshot: Option<archipel_model::Oid>,
     /// Stash commit affected by a stash operation.
     pub stash: Option<StashRecord>,
     /// The linked worktree a worktree operation creates or removes, and the
@@ -49,6 +51,7 @@ impl Recording {
             batch: None,
             snapshot_worktree: false,
             snapshot_paths: Vec::new(),
+            snapshot: None,
             stash: None,
             worktree: None,
         }
@@ -79,6 +82,13 @@ impl Recording {
     #[must_use]
     pub fn snapshot_paths(mut self, paths: &[String]) -> Self {
         self.snapshot_paths = paths.to_vec();
+        self
+    }
+
+    /// Records `snapshot`, taken before the operation.
+    #[must_use]
+    pub fn with_snapshot(mut self, snapshot: archipel_model::Oid) -> Self {
+        self.snapshot = Some(snapshot);
         self
     }
 
@@ -178,6 +188,8 @@ impl Journal {
         };
         let worktree_snapshot = if let Some((_, snapshot)) = &rec.worktree {
             *snapshot
+        } else if rec.snapshot.is_some() {
+            rec.snapshot
         } else if !rec.snapshot_paths.is_empty() {
             self.snapshots.snapshot_paths(repo, &rec.snapshot_paths)?
         } else if rec.snapshot_worktree {

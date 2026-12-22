@@ -526,6 +526,22 @@ pub trait StashWriter: Send + Sync {
     fn drop_stash(&self, repo: &RepoPath, index: u32) -> Result<(), GitError>;
     /// Stores a stash commit back into the stash list (undo of drop).
     fn stash_store(&self, repo: &RepoPath, oid: Oid, message: &str) -> Result<(), GitError>;
+    /// Makes a stash commit of the changes of `paths` only, staged and not
+    /// (untracked files and folders included), on top of what the stash
+    /// `onto` holds, if given. It is neither stored in the stash list nor
+    /// are the files changed. Refused when `onto` was not made on `HEAD` or
+    /// already holds one of the files, when a path is conflicted or a
+    /// submodule, and when nothing changed.
+    fn stash_create_paths(
+        &self,
+        repo: &RepoPath,
+        paths: &[String],
+        onto: Option<Oid>,
+        message: &str,
+    ) -> Result<Oid, GitError>;
+    /// Takes the changes of `paths` out of the index and the worktree, once
+    /// stashed: back to `HEAD`, or removed when it does not have them.
+    fn stash_clear_paths(&self, repo: &RepoPath, paths: &[String]) -> Result<(), GitError>;
 }
 
 /// Worktree snapshots taken before destructive operations, so undo can

@@ -1195,3 +1195,115 @@ fn interactive_rebase_refuses_merges_and_nothing_to_rebase() {
     let err = cli.rebase_commits(&path, "HEAD").unwrap_err().to_string();
     assert!(err.contains("nothing to rebase"), "{err}");
 }
+
+/// A repository with `a.txt`, `b.txt` and `c.txt` committed.
+fn setup_three() -> (TestRepo, RepoPath, GitCli) {
+    let (repo, path, cli) = setup();
+    repo.write("b.txt", "b\n").unwrap();
+    repo.write("c.txt", "c\n").unwrap();
+    repo.commit_all("three").unwrap();
+    (repo, path, cli)
+}
+
+fn read(repo: &TestRepo, name: &str) -> String {
+    std::fs::read_to_string(repo.path().join(name)).unwrap()
+}
+
+fn porcelain(repo: &TestRepo) -> String {
+    repo.git(&["status", "--porcelain", "--untracked-files=all"])
+        .unwrap()
+}
+
+#[test]
+fn a_path_stash_holds_that_file_only() {
+    let (repo, path, cli) = setup_three();
+    // `a.txt` staged then edited again; `b.txt` staged: it stays out.
+    repo.write("a.txt", "staged\n").unwrap();
+    repo.write("b.txt", "other\n").unwrap();
+    cli.stage(&path, &["a.txt".into(), "b.txt".into()]).unwrap();
+    repo.write("a.txt", "edited\n").unwrap();
+    let paths = ["a.txt".to_owned()];
+    let stash = cli
+        .stash_create_paths(&path, &paths, None, "On main: a.txt")
+        .unwrap();
+    // Nothing is touched until it is stored and the file cleared.
+    assert!(cli.stashes(&path).unwrap().is_empty());
+    assert_eq!(read(&repo, "a.txt"), "edited\n");
+    cli.stash_store(&path, stash, "On main: a.txt").unwrap();
+    cli.stash_clear_paths(&path, &paths).unwrap();
+    assert_eq!(porcelain(&repo).trim_end(), "M  b.txt");
+    let listed = cli.stashes(&path).unwrap();
+    assert_eq!(listed[0].title(), "a.txt");
+    assert_eq!(Some(listed[0].base), cli.resolve(&path, "HEAD").unwrap());
+    let shown = repo
+        .git(&["stash", "show", "--include-untracked", "--name-only"])
+        .unwrap();
+    assert_eq!(shown.trim(), "a.txt");
+    // Git reads it back, what was staged included.
+    cli.unstage(&path, &["b.txt".into()]).unwrap();
+    cli.discard(&path, &["b.txt".into()]).unwrap();
+    cli.stash_apply_index(&path, 0).unwrap();
+    assert_eq!(read(&repo, "a.txt"), "edited\n");
+    assert_eq!(repo.git(&["show", ":a.txt"]).unwrap().trim(), "staged");
+}
+
+#[test]
+fn path_stashes_take_new_deleted_and_renamed_files() {
+    let (repo, path, cli) = setup_three();
+    let root = repo.path().to_path_buf();
+    std::fs::create_dir_all(root.join("dir")).unwrap();
+    repo.write("dir/new [1].txt", "new\n").unwrap();
+    repo.write("dir/two.txt", "two\n").unwrap();
+    repo.write("added.txt", "added\n").unwrap();
+    cli.stage(&path, &["added.txt".into()]).unwrap();
+    std::fs::remove_file(root.join("c.txt")).unwrap();
+    repo.git(&["mv", "b.txt", "moved.txt"]).unwrap();
+    let before = porcelain(&repo);
+    let sets: [&[&str]; 4] = [
+        &["dir/"],
+        &["added.txt"],
+        &["c.txt"],
+        &["moved.txt", "b.txt"],
+    ];
+    for set in sets {
+        let paths: Vec<String> = set.iter().map(|&p| p.to_owned()).collect();
+        let onto = cli.stashes(&path).unwrap().first().map(|s| s.oid);
+        let stash = cli.stash_create_paths(&path, &paths, onto, "all").unwrap();
+        cli.stash_store(&path, stash, "all").unwrap();
+        cli.stash_clear_paths(&path, &paths).unwrap();
+    }
+    assert_eq!(porcelain(&repo), "");
+    assert_eq!(read(&repo, "b.txt"), "b\n");
+    // The last one holds them all.
+    cli.stash_apply_index(&path, 0).unwrap();
+    assert_eq!(porcelain(&repo), before);
+}
+
+#[test]
+fn path_stashes_refuse_what_would_lose_changes() {
+    let (repo, path, cli) = setup_three();
+    let a = ["a.txt".to_owned()];
+    let refused = |r: Result<Oid, GitError>, why: &str| {
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(
+        cli.stash_create_paths(&path, &a, None, "m"),
+        "nothing to stash",
+    );
+    repo.write("a.txt", "first\n").unwrap();
+    let stash = cli.stash_create_paths(&path, &a, None, "m").unwrap();
+    // The version stashed first would be lost.
+    repo.write("a.txt", "second\n").unwrap();
+    refused(
+        cli.stash_create_paths(&path, &a, Some(stash), "m"),
+        "already in this stash",
+    );
+    // Not on `HEAD` any more.
+    repo.commit_all("moved on").unwrap();
+    repo.write("b.txt", "edited\n").unwrap();
+    refused(
+        cli.stash_create_paths(&path, &["b.txt".into()], Some(stash), "m"),
+        "not made on the current commit",
+    );
+}

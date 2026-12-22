@@ -19,7 +19,6 @@ use crate::staging::StagingEvent;
 use crate::theme::{color, lane, mono_font, radius, row_height};
 use crate::widgets::{SHORT_OID, list_row, scroll_list};
 
-use super::details::stash_title;
 use super::menu::MenuTarget;
 use super::refs_panel::{branch_drag_and_drop, is_branch};
 use super::{Item, RepoView, lock};
@@ -527,7 +526,7 @@ impl RepoView {
         let linked = k > 0 && self.placed()[k - 1].row == stash.row;
         let cell = stash_cell(base, stash.lane, linked, self.wip_lane_at(stash.row), cx);
         let name = format!("stash@{{{}}}", stash.entry.index);
-        let title = stash_title(&stash.entry.message).to_owned();
+        let title = stash.entry.title().to_owned();
         let time = stash.entry.time;
         let selected = self.stash_selected == Some(oid);
         let tint = color(cx, T::StatusDirty);

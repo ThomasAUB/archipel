@@ -32,6 +32,7 @@ mod commit_panel;
 mod conventional;
 mod diff_view;
 mod file_edit;
+mod file_menu;
 mod fonts;
 mod forecast_badge;
 mod forge_panel;

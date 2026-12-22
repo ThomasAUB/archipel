@@ -9,6 +9,7 @@ mod interactive;
 mod read;
 mod runner;
 mod squash;
+mod stash;
 mod submodule;
 mod tree;
 mod worktree;

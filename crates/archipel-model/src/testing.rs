@@ -838,6 +838,19 @@ impl StashWriter for FakeGit {
         });
         Ok(())
     }
+    fn stash_create_paths(
+        &self,
+        repo: &RepoPath,
+        paths: &[String],
+        _onto: Option<Oid>,
+        _message: &str,
+    ) -> Result<Oid, GitError> {
+        self.record("stash_create_paths", repo, paths.join(","))?;
+        Ok(self.fresh_oid())
+    }
+    fn stash_clear_paths(&self, repo: &RepoPath, paths: &[String]) -> Result<(), GitError> {
+        self.record("stash_clear_paths", repo, paths.join(","))
+    }
 }
 
 impl WorktreeSnapshots for FakeGit {

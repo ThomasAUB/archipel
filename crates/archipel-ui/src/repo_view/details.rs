@@ -300,11 +300,7 @@ impl RepoView {
             .child(
                 div()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(format!(
-                        "stash@{{{}}}: {}",
-                        entry.index,
-                        stash_title(&entry.message)
-                    )),
+                    .child(format!("stash@{{{}}}: {}", entry.index, entry.title())),
             )
             .child(
                 div()
@@ -452,15 +448,6 @@ fn copy_sha(
         }))
         .child(text)
         .children(bubble)
-}
-
-/// Message of a stash without the `On <branch>: ` Git prefixes to the
-/// message given at push time.
-pub(super) fn stash_title(message: &str) -> &str {
-    message
-        .strip_prefix("On ")
-        .and_then(|m| m.split_once(": "))
-        .map_or(message, |(_, m)| m)
 }
 
 /// A file's path, both of them when it was renamed.

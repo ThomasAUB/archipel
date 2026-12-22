@@ -925,3 +925,44 @@ fn reset_branch_to_moves_a_diverged_branch_and_undoes() {
         .map(str::to_owned);
     assert_eq!(on.as_deref(), Some("side"));
 }
+
+#[test]
+fn stashing_a_file_then_adding_another_undoes_step_by_step() {
+    let e = env();
+    e.repo.write("b.txt", "b\n").unwrap();
+    e.repo.commit_all("b").unwrap();
+    let read = |name: &str| std::fs::read_to_string(e.repo.path().join(name)).unwrap();
+    e.repo.write("a.txt", "wip a\n").unwrap();
+    e.repo.write("b.txt", "wip b\n").unwrap();
+    e.repo.write("new.txt", "new\n").unwrap();
+    e.actions.stash_paths(&e.path, &["a.txt".into()]).unwrap();
+    assert_eq!(
+        (read("a.txt"), read("b.txt")),
+        ("one\n".into(), "wip b\n".into())
+    );
+    let first = e.cli.stashes(&e.path).unwrap().remove(0);
+    assert_eq!(first.title(), "a.txt");
+
+    for file in ["b.txt", "new.txt"] {
+        let onto = e.cli.stashes(&e.path).unwrap()[0].oid;
+        e.actions
+            .stash_add_paths(&e.path, onto, &[file.into()])
+            .unwrap();
+        // It takes the place of the former one.
+        let listed = e.cli.stashes(&e.path).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].message, first.message);
+    }
+    assert!(!e.cli.summary(&e.path).unwrap().changes.is_dirty());
+
+    e.undo_last().unwrap();
+    assert_eq!(read("new.txt"), "new\n");
+    assert_eq!(read("b.txt"), "b\n");
+    e.undo_last().unwrap();
+    assert_eq!(read("b.txt"), "wip b\n");
+    let listed = e.cli.stashes(&e.path).unwrap();
+    assert_eq!((listed.len(), listed[0].oid), (1, first.oid));
+    e.undo_last().unwrap();
+    assert_eq!(read("a.txt"), "wip a\n");
+    assert!(e.cli.stashes(&e.path).unwrap().is_empty());
+}
