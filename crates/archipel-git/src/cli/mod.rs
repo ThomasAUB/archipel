@@ -5,6 +5,7 @@ mod copy;
 mod file_history;
 mod files;
 mod forecast;
+mod hooks;
 mod interactive;
 mod read;
 mod runner;

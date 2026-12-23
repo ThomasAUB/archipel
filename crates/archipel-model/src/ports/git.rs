@@ -369,7 +369,20 @@ pub trait StashReader: Send + Sync {
 /// Creates commits. Hooks and signing run as in the user's terminal.
 pub trait CommitWriter: Send + Sync {
     /// Commits the index (or amends `HEAD`) and returns the new commit id.
-    fn commit(&self, repo: &RepoPath, request: &CommitRequest) -> Result<Oid, GitError>;
+    /// The hooks it runs are reported to `progress`. Cancelling stops Git
+    /// before it commits; a hook already running may end on its own.
+    fn commit_watched(
+        &self,
+        repo: &RepoPath,
+        request: &CommitRequest,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<Oid, GitError>;
+
+    /// [`Self::commit_watched`] with nobody watching.
+    fn commit(&self, repo: &RepoPath, request: &CommitRequest) -> Result<Oid, GitError> {
+        self.commit_watched(repo, request, &NoProgress, &CancelToken::new())
+    }
 }
 
 /// Reads and writes files of the worktree as raw bytes (the diff view's

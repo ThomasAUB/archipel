@@ -1,7 +1,9 @@
 //! Writer traits implemented with the CLI (the only write path, by design).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use archipel_model::hooks::HookProgress;
 use archipel_model::ports::{
     BranchWriter, CommitWriter, HistoryRewriter, IndexWriter, MergeToolInfo, MergeToolLauncher,
     RefReader, RefWriter, RemoteOps, RemoteReader, RemoteUrlScope, RemoteWriter, RepoCreator,
@@ -12,7 +14,7 @@ use archipel_model::requests::{
     PatchDirection, PullMode, PushRequest, ResetMode, SequenceAction, StashApplyMode, StashRequest,
     TagRequest, UntrackedMode,
 };
-use archipel_model::{CancelToken, GitError, Oid, ProgressSink, RepoOp, RepoPath};
+use archipel_model::{CancelToken, GitError, Oid, Progress, ProgressSink, RepoOp, RepoPath};
 
 use super::GitCli;
 use super::runner::{Cmd, CmdKind};
@@ -108,15 +110,56 @@ impl GitCli {
     }
 }
 
+/// Forwards the hooks of a commit, noting when one shows it is created.
+struct CommitSink<'a> {
+    to: &'a dyn ProgressSink,
+    committed: AtomicBool,
+}
+
+impl ProgressSink for CommitSink<'_> {
+    fn report(&self, progress: Progress) {
+        self.to.report(progress);
+    }
+
+    fn report_hooks(&self, hooks: HookProgress) {
+        if hooks
+            .hooks
+            .iter()
+            .any(|h| matches!(h.name.as_str(), "post-commit" | "post-rewrite"))
+        {
+            self.committed.store(true, Ordering::Relaxed);
+        }
+        self.to.report_hooks(hooks);
+    }
+}
+
 impl CommitWriter for GitCli {
-    fn commit(&self, repo: &RepoPath, request: &CommitRequest) -> Result<Oid, GitError> {
+    fn commit_watched(
+        &self,
+        repo: &RepoPath,
+        request: &CommitRequest,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<Oid, GitError> {
+        let sink = CommitSink {
+            to: progress,
+            committed: AtomicBool::new(false),
+        };
         // The message goes through stdin (`-F -`) so hooks and signing run normally.
         let mut cmd = Cmd::new(repo.as_path(), CmdKind::Write, &["commit", "-F", "-"])
-            .stdin(request.message.clone());
+            .stdin(request.message.clone())
+            .cancel(cancel)
+            .hooks(&sink);
         if request.mode == CommitMode::Amend {
             cmd = cmd.arg("--amend");
         }
-        self.runner.run(cmd)?;
+        match self.runner.run(cmd) {
+            // Too late to cancel: only what runs after the commit stopped.
+            Err(GitError::Cancelled) if sink.committed.load(Ordering::Relaxed) => {}
+            result => {
+                result?;
+            }
+        }
         self.head(repo)
     }
 }
