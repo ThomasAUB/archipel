@@ -114,6 +114,7 @@ A minimal view, one row per repo:
 - One message applied everywhere; preview of the staged files per repo.
 - Partial-failure handling: if a hook fails on one repo, show a clear report (committed / failed) and allow a retry — no fake "all or nothing".
 - Options: push after commit, ticket prefix (e.g. `JIRA-123`; after a Conventional Commits `type(scope): ` header when the message has one), message templates.
+- Git hooks: while the hooks of a commit run (repo tab, dashboard quick edit pane, multi-repo commit, version bump of a release), a window names the hook running and lists its checks with their results as they come. Git tells which hook runs (its trace, git 2.22 and later); the checks are read from the output of the [pre-commit](https://pre-commit.com) framework, any other tool shows the hook and the last line it prints. The commit can be cancelled until it is created (a check already running may end on its own) or left to run in the background; a failure shows the output. A commit that failed or was cancelled in a repo tab or the quick edit pane gives its message back. The time hooks take does not count towards the timeout of local commands.
 
 ### 5. Repo view + graph — P0
 - Commit graph, diff, staging per file / hunk / line. The graph can also show the reflog (palette toggle, per project): the commits only `HEAD`'s reflog still reaches, the latest of each lost line badged `HEAD@{n}`.

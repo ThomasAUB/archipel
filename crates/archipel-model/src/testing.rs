@@ -525,7 +525,14 @@ impl StashReader for FakeGit {
 }
 
 impl CommitWriter for FakeGit {
-    fn commit(&self, repo: &RepoPath, request: &CommitRequest) -> Result<Oid, GitError> {
+    fn commit_watched(
+        &self,
+        repo: &RepoPath,
+        request: &CommitRequest,
+        _progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<Oid, GitError> {
+        cancel.check()?;
         self.record("commit", repo, request.message.clone())?;
         let new = self.fresh_oid();
         self.with_repo(repo, |r| {

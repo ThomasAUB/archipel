@@ -17,7 +17,7 @@ use archipel_model::requests::{
     PullMode, PushRequest, ResetMode, SequenceAction, StashApplyMode, StashRequest, TagRequest,
     UntrackedMode,
 };
-use archipel_model::{CancelToken, GitError, Oid, ProgressSink, RepoPath};
+use archipel_model::{CancelToken, GitError, NoProgress, Oid, ProgressSink, RepoPath};
 
 use crate::error::OpError;
 use crate::journal::{Journal, Recording};
@@ -330,6 +330,19 @@ impl RepoActions {
         request: &CommitRequest,
         batch: Option<BatchId>,
     ) -> Result<Oid, OpError> {
+        self.commit_watched(repo, request, batch, &NoProgress, &CancelToken::new())
+    }
+
+    /// [`Self::commit`], reporting the hooks to `progress`; cancelling
+    /// stops it before the commit is created.
+    pub fn commit_watched(
+        &self,
+        repo: &RepoPath,
+        request: &CommitRequest,
+        batch: Option<BatchId>,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<Oid, OpError> {
         let kind = if request.mode == CommitMode::Amend {
             OperationKind::Amend
         } else {
@@ -337,8 +350,11 @@ impl RepoActions {
         };
         let summary = request.message.lines().next().unwrap_or_default();
         let rec = Recording::new(kind, format!("Commit “{summary}”")).in_batch(batch);
-        self.journal
-            .record(repo, rec, || self.git.commits.commit(repo, request))
+        self.journal.record(repo, rec, || {
+            self.git
+                .commits
+                .commit_watched(repo, request, progress, cancel)
+        })
     }
 
     /// Stages whole files.

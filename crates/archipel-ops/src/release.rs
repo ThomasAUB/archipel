@@ -84,7 +84,7 @@ impl RepoActions {
         let bump = if request.edits.is_empty() {
             None
         } else {
-            Some(self.bump_commit(repo, request, batch)?)
+            Some(self.bump_commit(repo, request, batch, progress, cancel)?)
         };
         let message = if request.tag_message.trim().is_empty() {
             request.tag.clone()
@@ -228,6 +228,8 @@ impl RepoActions {
         repo: &RepoPath,
         request: &ReleaseRequest,
         batch: Option<BatchId>,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
     ) -> Result<Oid, OpError> {
         let git = self.ports();
         let paths: Vec<String> = request.edits.iter().map(|e| e.path.clone()).collect();
@@ -242,12 +244,14 @@ impl RepoActions {
                     written += 1;
                 }
                 git.index.stage(repo, &paths)?;
-                git.commits.commit(
+                git.commits.commit_watched(
                     repo,
                     &CommitRequest {
                         message: request.commit_message.clone(),
                         mode: CommitMode::New,
                     },
+                    progress,
+                    cancel,
                 )
             })();
             if result.is_err() {

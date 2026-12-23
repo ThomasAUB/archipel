@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use archipel_model::hooks::HookProgress;
 use archipel_model::settings::Settings;
 use archipel_model::{CancelToken, Progress, ProgressSink, RepoId};
 use tokio::sync::{Notify, Semaphore, broadcast, oneshot};
@@ -85,6 +86,8 @@ pub enum OpEventKind {
     Started,
     /// Progress report.
     Progress(Progress),
+    /// The hooks it runs progressed: all of them so far.
+    Hooks(HookProgress),
     /// Finished; `Err` carries the error message.
     Finished(Result<(), String>),
 }
@@ -157,6 +160,10 @@ impl OpContext {
 impl ProgressSink for OpContext {
     fn report(&self, progress: Progress) {
         self.emit(OpEventKind::Progress(progress));
+    }
+
+    fn report_hooks(&self, hooks: HookProgress) {
+        self.emit(OpEventKind::Hooks(hooks));
     }
 }
 
@@ -253,6 +260,9 @@ pub struct Scheduler {
     background: Arc<Mutex<HashMap<RepoId, CancelToken>>>,
     /// Write and network operations submitted and not finished, per repo.
     pending_writes: Arc<Mutex<HashMap<RepoId, usize>>>,
+    /// Cancellation of the operations submitted and not finished, for
+    /// [`Self::cancel`].
+    cancels: Arc<Mutex<HashMap<OpId, CancelToken>>>,
     events: broadcast::Sender<OpEvent>,
     next_id: AtomicU64,
 }
@@ -273,6 +283,7 @@ impl Scheduler {
             repo_locks: Mutex::new(HashMap::new()),
             background: Arc::default(),
             pending_writes: Arc::default(),
+            cancels: Arc::default(),
             events: broadcast::channel(EVENT_CAPACITY).0,
             next_id: AtomicU64::new(1),
         }
@@ -282,6 +293,15 @@ impl Scheduler {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<OpEvent> {
         self.events.subscribe()
+    }
+
+    /// Requests the cancellation of a running operation known by its events
+    /// only; its [`OpHandle`] also cancels one still waiting. Ignored once
+    /// it finished.
+    pub fn cancel(&self, id: OpId) {
+        if let Some(cancel) = lock(&self.cancels).get(&id) {
+            cancel.cancel();
+        }
     }
 
     /// The runtime operations run on.
@@ -358,6 +378,8 @@ impl Scheduler {
         };
         let wake = Arc::new(Notify::new());
         let woken = wake.clone();
+        lock(&self.cancels).insert(id, cancel.clone());
+        let cancels = self.cancels.clone();
         self.runtime.spawn(async move {
             // Waiting for the repo lock and the pool permit ends early when
             // the handle is cancelled, so a cancelled op leaves the queue
@@ -376,6 +398,7 @@ impl Scheduler {
             // Release the repo before reporting: whoever waits for the
             // result may submit the next op on it right away.
             drop((resources, held, pending));
+            lock(&cancels).remove(&id);
             // The receiver may have been dropped: nobody waits for the result.
             let _ = tx.send(result);
         });

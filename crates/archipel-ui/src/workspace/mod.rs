@@ -9,6 +9,7 @@
 
 mod commands;
 mod dashboard;
+mod hooks;
 mod menus;
 mod overlays;
 mod sidebar;
@@ -102,6 +103,8 @@ pub struct Workspace {
     /// that tab is shown (an operation left conflicts).
     open_conflict: Option<(RepoId, String)>,
     overlay: Option<(Overlay, Subscription)>,
+    /// The Git hooks running, or failed and not closed yet, by operation.
+    hook_watches: Vec<hooks::HookWatch>,
     /// Quick edit pane of the dashboard (a plain click on a row).
     quick_edit: Option<(Entity<QuickEdit>, [Subscription; 3])>,
     /// Views of the dashboard rows (flat list), by repo.
@@ -191,6 +194,7 @@ impl Workspace {
             repo_views: HashMap::new(),
             open_conflict: None,
             overlay: None,
+            hook_watches: Vec::new(),
             quick_edit: None,
             dash_rows: HashMap::new(),
             log: VecDeque::new(),
@@ -230,6 +234,8 @@ impl Workspace {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // Missed events: resync every repo as if each changed.
                         let resync = this.update(cx, |w, cx| {
+                            // Their end may be among the missed events.
+                            w.hook_watches.clear();
                             let ids = w.core.rows().iter().map(|r| r.id).collect();
                             w.on_event(AppEvent::RowsChanged(ids), cx);
                         });
@@ -247,8 +253,9 @@ impl Workspace {
     fn on_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
         match event {
             AppEvent::Op(op) => {
+                self.on_hook_event(&op, cx);
                 let line = match &op.kind {
-                    OpEventKind::Queued => None,
+                    OpEventKind::Queued | OpEventKind::Hooks(_) => None,
                     OpEventKind::Started => Some((format!("▶ {}", op.label), false)),
                     OpEventKind::Progress(p) => {
                         let total = p.total.map_or_else(String::new, |t| format!("/{t}"));
@@ -404,6 +411,7 @@ impl Render for Workspace {
         };
         let drawer_open = self.core.drawer_open();
         let overlay = self.render_overlay(cx);
+        let hooks = self.render_hooks(cx);
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -420,6 +428,10 @@ impl Render for Workspace {
             // Escape closes the open menu before anything under it hears
             // the key; else, once the focused view let it pass, the overlay.
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if this.hooks_key(e, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if is_escape(e) && this.menu.is_some() {
                     this.close_menu(cx);
                     cx.stop_propagation();
@@ -461,5 +473,6 @@ impl Render for Workspace {
             .child(self.render_status(window, cx))
             .children(overlay)
             .children(context_menu)
+            .children(hooks)
     }
 }

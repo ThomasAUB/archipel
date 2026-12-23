@@ -7,8 +7,9 @@
 use std::ops::ControlFlow;
 
 use archipel_fixtures::{TestRepo, git};
-use archipel_git::GitCli;
+use archipel_git::{CliConfig, GitCli};
 use archipel_model::changes::ChangeKind;
+use archipel_model::hooks::{HookProgress, HookRun, HookState, HookStep};
 use archipel_model::ports::{
     BranchWriter, ChurnReader, CommitWriter, DiffReader, DiffSide, HistoryRewriter, IndexWriter,
     RefReader, RefWriter, RemoteOps, RemoteReader, RemoteUrlScope, RemoteWriter, RepoCreator,
@@ -20,7 +21,7 @@ use archipel_model::requests::{
     StashApplyMode, StashRequest, TagRequest, UntrackedMode,
 };
 use archipel_model::{
-    CancelToken, GitError, HeadState, NoProgress, Oid, Progress, RepoOp, RepoPath,
+    CancelToken, GitError, HeadState, NoProgress, Oid, Progress, ProgressSink, RepoOp, RepoPath,
 };
 
 fn setup() -> (TestRepo, RepoPath, GitCli) {
@@ -1367,4 +1368,149 @@ fn a_stash_is_split_by_file() {
     assert_eq!(read(&repo, "new [1].txt"), "new\n");
     assert_eq!(read(&repo, "other.txt"), "other\n");
     assert!(!root.join("b.txt").exists() && !root.join("c.txt").exists());
+}
+
+/// Writes a hook of `repo`.
+fn add_hook(repo: &TestRepo, name: &str, script: &str) {
+    let hook = repo.path().join(".git/hooks").join(name);
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Keeps every state of the hooks reported.
+#[derive(Default)]
+struct HookLog(std::sync::Mutex<Vec<HookProgress>>);
+
+impl ProgressSink for HookLog {
+    fn report(&self, _progress: Progress) {}
+    fn report_hooks(&self, hooks: HookProgress) {
+        self.0.lock().unwrap().push(hooks);
+    }
+}
+
+/// A line of the pre-commit framework, in two parts around its check.
+fn check(name: &str, then: &str, result: &str) -> String {
+    let dots = ".".repeat(79 - 6 - name.len());
+    format!("printf '{name}{dots}' >&2\n{then}\necho {result} >&2")
+}
+
+fn request(message: &str) -> CommitRequest {
+    CommitRequest {
+        message: message.into(),
+        mode: CommitMode::New,
+    }
+}
+
+#[test]
+fn hooks_are_reported_as_they_run() {
+    let (repo, path, cli) = setup();
+    add_hook(
+        &repo,
+        "pre-commit",
+        &[
+            check("first", "", "Passed"),
+            // Git run by a hook traces to the same file.
+            check("second", "git status >/dev/null; sleep 1", "Failed"),
+            "echo '- hook id: second' >&2\nexit 1".into(),
+        ]
+        .join("\n"),
+    );
+    repo.write("b.txt", "b\n").unwrap();
+    cli.stage(&path, &["b.txt".into()]).unwrap();
+    let log = HookLog::default();
+    let result = cli.commit_watched(&path, &request("b"), &log, &CancelToken::new());
+    assert!(matches!(result, Err(GitError::CommandFailed { .. })));
+    let log = log.0.into_inner().unwrap();
+    let step = |name: &str, state| HookStep {
+        name: name.into(),
+        state,
+    };
+    // Seen while it ran, not only once done.
+    assert!(
+        log.iter().any(|p| p.running()
+            && p.hooks[0].steps
+                == [
+                    step("first", HookState::Passed),
+                    step("second", HookState::Running)
+                ]),
+        "{log:?}"
+    );
+    assert_eq!(
+        log.last().unwrap(),
+        &HookProgress {
+            hooks: vec![HookRun {
+                name: "pre-commit".into(),
+                state: HookState::Failed,
+                steps: vec![
+                    step("first", HookState::Passed),
+                    step("second", HookState::Failed)
+                ],
+            }],
+            output: vec!["- hook id: second".into()],
+            ended: true,
+        }
+    );
+}
+
+#[test]
+fn a_commit_without_hooks_reports_none() {
+    let (repo, path, cli) = setup();
+    repo.write("b.txt", "b\n").unwrap();
+    cli.stage(&path, &["b.txt".into()]).unwrap();
+    let log = HookLog::default();
+    cli.commit_watched(&path, &request("b"), &log, &CancelToken::new())
+        .unwrap();
+    assert_eq!(log.0.into_inner().unwrap(), []);
+}
+
+#[test]
+fn a_long_hook_does_not_time_out() {
+    let (repo, path, _) = setup();
+    let cli = GitCli::new(CliConfig {
+        local_timeout: std::time::Duration::from_secs(2),
+        ..CliConfig::default()
+    });
+    add_hook(&repo, "pre-commit", "sleep 4");
+    repo.write("b.txt", "b\n").unwrap();
+    cli.stage(&path, &["b.txt".into()]).unwrap();
+    commit(&cli, &path, "slow").unwrap();
+}
+
+#[test]
+fn cancelling_stops_the_commit_until_it_is_created() {
+    /// Cancels as soon as a hook runs.
+    struct CancelOnHook(CancelToken);
+    impl ProgressSink for CancelOnHook {
+        fn report(&self, _progress: Progress) {}
+        fn report_hooks(&self, hooks: HookProgress) {
+            if hooks.running() {
+                self.0.cancel();
+            }
+        }
+    }
+    let (repo, path, cli) = setup();
+    let head = cli.resolve(&path, "HEAD").unwrap();
+    repo.write("b.txt", "b\n").unwrap();
+    cli.stage(&path, &["b.txt".into()]).unwrap();
+    add_hook(&repo, "pre-commit", "sleep 2");
+    let sink = CancelOnHook(CancelToken::new());
+    let result = cli.commit_watched(&path, &request("b"), &sink, &sink.0);
+    assert!(matches!(result, Err(GitError::Cancelled)), "{result:?}");
+    // Not a moment later either, once the hook has ended.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert_eq!(cli.resolve(&path, "HEAD").unwrap(), head);
+
+    // The commit exists once post-commit runs: it is told as done.
+    std::fs::remove_file(repo.path().join(".git/hooks/pre-commit")).unwrap();
+    add_hook(&repo, "post-commit", "sleep 2");
+    let sink = CancelOnHook(CancelToken::new());
+    let oid = cli
+        .commit_watched(&path, &request("b"), &sink, &sink.0)
+        .unwrap();
+    assert_ne!(Some(oid), head);
 }

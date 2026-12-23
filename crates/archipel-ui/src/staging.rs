@@ -422,7 +422,9 @@ pub(crate) fn arm_discard<V: Staging>(
     }
 }
 
-/// Commits the staged files (or amends), then pushes when `push`.
+/// Commits the staged files (or amends), then pushes when `push`. The
+/// message comes back when no commit was created (a hook refused it, it was
+/// cancelled).
 pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut Context<V>) {
     let message = v.panel().message(cx);
     if message.is_empty() {
@@ -438,6 +440,7 @@ pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut C
         v.report("Stage files first".into(), cx);
         return;
     }
+    let typed = message.clone();
     let emoji = v
         .core()
         .project()
@@ -451,6 +454,7 @@ pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut C
         CommitMode::New
     };
     v.panel().set_message("", window, cx);
+    let (committed, outcome) = tokio::sync::oneshot::channel();
     let (label, class) = if push {
         ("Commit and push", OpClass::Network)
     } else {
@@ -461,10 +465,30 @@ pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut C
         label.into(),
         cx,
         Box::new(move |a, p, op| {
-            a.commit(p, &CommitRequest { message, mode }, None)?;
+            let request = CommitRequest { message, mode };
+            a.commit_watched(p, &request, None, op, op.cancel())?;
+            // The view may have been closed meanwhile.
+            let _ = committed.send(());
             if push { push_current(a, p, op) } else { Ok(()) }
         }),
     );
+    cx.spawn_in(window, async move |this, cx| {
+        // Dropped unsent when the commit failed.
+        if outcome.await.is_ok() {
+            return;
+        }
+        let _ = this.update_in(cx, |v: &mut V, window, cx| {
+            let panel = v.panel();
+            // Another message was started meanwhile.
+            if !panel.message(cx).is_empty() {
+                return;
+            }
+            panel.amend = amend;
+            panel.set_message(&typed, window, cx);
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// Checks or unchecks Amend. Checking it with an empty message box fills

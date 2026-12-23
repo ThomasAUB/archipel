@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 archipel-model.workspace = true
 gix = { workspace = true, features = ["status", "revision", "max-performance", "sha1", "parallel", "index", "dirwalk"] }
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

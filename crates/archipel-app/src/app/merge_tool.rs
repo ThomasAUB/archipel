@@ -145,7 +145,7 @@ impl App {
                     None => {}
                 }
             }
-            OpEventKind::Queued | OpEventKind::Progress(_) => {}
+            OpEventKind::Queued | OpEventKind::Progress(_) | OpEventKind::Hooks(_) => {}
         }
     }
 
