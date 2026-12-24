@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::GitError;
+use crate::hooks::HookProgress;
 
 /// A cheap, cloneable cancellation flag. Long operations poll it between steps.
 #[derive(Clone, Debug, Default)]
@@ -58,6 +59,12 @@ pub struct Progress {
 pub trait ProgressSink: Send + Sync {
     /// Called for each progress update, possibly from a worker thread.
     fn report(&self, progress: Progress);
+
+    /// Called each time the hooks run by the operation progress, with all
+    /// of them so far. Ignored by default.
+    fn report_hooks(&self, hooks: HookProgress) {
+        let _ = hooks;
+    }
 }
 
 /// A sink that ignores every update.

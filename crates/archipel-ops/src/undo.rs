@@ -21,7 +21,7 @@ use archipel_model::summary::RepoOp;
 use archipel_model::worktree::{WorktreeAddRequest, WorktreeTarget};
 use archipel_model::{CancelToken, Oid, ProgressSink, RepoId, RepoPath};
 
-use crate::actions::{GitPorts, split_remote_ref};
+use crate::actions::{GitPorts, STASH_REF, split_remote_ref};
 use crate::batch::{BatchReport, Outcome};
 use crate::error::OpError;
 use crate::journal::Journal;
@@ -246,7 +246,9 @@ impl UndoService {
                 }
                 Ok(UndoPlan::Steps { steps, note: None })
             }
-            K::StashPush | K::StashDrop | K::StashPop => stash_plan(entry, direction),
+            K::StashPush | K::StashDrop | K::StashPop | K::StashAdd | K::StashTake => {
+                stash_plan(entry, direction)
+            }
             K::Discard => match (direction, entry.worktree_snapshot) {
                 (Direction::Undo, Some(oid)) => Ok(UndoPlan::Steps {
                     steps: vec![UndoStep::RestorePaths(oid)],
@@ -813,11 +815,31 @@ fn stash_plan(entry: &JournalEntry, direction: Direction) -> Result<UndoPlan, Op
         .ok_or_else(|| OpError::Refused("no stash was recorded".into()))?;
     let steps = match (entry.kind, direction) {
         (K::StashPush, Direction::Undo) => vec![UndoStep::StashPop(record.oid)],
+        // The stash as it was, then the files added back in the worktree.
+        (K::StashAdd, Direction::Undo) => {
+            let (Some(added), Some(files)) =
+                (entry.after.target(STASH_REF), entry.worktree_snapshot)
+            else {
+                return Err(OpError::Refused("no stash was recorded".into()));
+            };
+            vec![
+                UndoStep::StashDrop(added),
+                UndoStep::StashStore(record),
+                UndoStep::ApplySnapshot(files),
+            ]
+        }
         (OperationKind::StashDrop, Direction::Undo) => vec![UndoStep::StashStore(record)],
         (OperationKind::StashDrop, Direction::Redo) => vec![UndoStep::StashDrop(record.oid)],
-        (OperationKind::StashPop, Direction::Undo) => {
+        (K::StashPop | K::StashTake, Direction::Undo) => {
+            let mut steps = Vec::new();
+            // The stash of the files left takes back its former place.
+            if entry.kind == K::StashTake {
+                let left = entry.after.target(STASH_REF);
+                steps.extend(left.map(UndoStep::StashDrop));
+            }
+            steps.push(UndoStep::StashStore(record));
             return Ok(UndoPlan::Steps {
-                steps: vec![UndoStep::StashStore(record)],
+                steps,
                 note: Some(
                     "the stash entry is back; the changes it applied are kept in the working tree"
                         .into(),

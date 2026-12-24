@@ -53,6 +53,18 @@ pub struct StashEntry {
     pub message: String,
 }
 
+impl StashEntry {
+    /// The message without the `On <branch>: ` Git prefixes to the one
+    /// given at push time.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.message
+            .strip_prefix("On ")
+            .and_then(|m| m.split_once(": "))
+            .map_or(&self.message, |(_, m)| m)
+    }
+}
+
 /// The branches a commit graph walks from: every ref but the muted
 /// branches, or the solo branch only (over the muted ones). Branches are
 /// named as the graph badges name them (`main`, `origin/main`); a name

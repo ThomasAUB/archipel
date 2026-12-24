@@ -213,6 +213,9 @@ pub struct RepoView {
     stashes: Vec<PlacedStash>,
     /// Commit id of the selected stash.
     stash_selected: Option<Oid>,
+    /// The message of the selected stash once a file is being popped out of
+    /// it: the stash replacing it is selected in turn.
+    stash_popped_from: Option<String>,
     /// Diff of the selected commit or stash, listed in the details pane.
     details: Option<(Oid, Arc<DiffDoc>)>,
     /// Diff of a multi-selection: oldest, newest, and the changes of the
@@ -342,6 +345,7 @@ impl RepoView {
             head_link: None,
             stashes: Vec::new(),
             stash_selected: None,
+            stash_popped_from: None,
             details: None,
             compare: None,
             message: None,

@@ -25,14 +25,15 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, MouseButton, MouseDownEvent,
-    Pixels, Point, SharedString, Stateful, Subscription, Window, div, px,
+    AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, MouseButton,
+    MouseDownEvent, Pixels, Point, SharedString, Stateful, Subscription, Window, div, px,
 };
 
 use crate::armed::Armed;
 use crate::conventional::{self, Conventional};
 use crate::diff_view::DiffDoc;
 use crate::file_edit::FileEdit;
+use crate::file_menu::{self, FileMenu};
 use crate::forge_panel::ForgeTab;
 use crate::ignore::{self, IgnoreDialog};
 use crate::image_view::compare::ImageDiff;
@@ -42,7 +43,7 @@ use crate::theme::{color, row_height};
 use crate::widgets::{
     ClickIf as _, Slot as _, TextTooltip, button, check, check_menu_item, context_menu,
     icon_button, icon_text_button, list_row, popup_at, primary_button, section, steady_button,
-    steady_icon_button,
+    steady_icon_button, subject_input,
 };
 use crate::workspace::RunAction;
 
@@ -128,6 +129,8 @@ pub struct Panel {
     /// Diffs wrap long lines at the view's width instead of scrolling
     /// sideways.
     pub(crate) wrap: bool,
+    /// The merge view's Ours and Theirs scroll up and down together.
+    pub(crate) sync_scroll: bool,
     /// The find bar of the open diff (`Ctrl+F`), while open: its query.
     pub(crate) find: Option<Entity<InputState>>,
     /// The whole-file version of the open diff: the diff it is read for,
@@ -146,6 +149,8 @@ pub struct Panel {
     /// Right-click on Push: the remotes to push the current branch to,
     /// picked in a menu.
     push_menu: Option<PushMenu>,
+    /// The right-click menu of a file, while open.
+    pub(crate) file_menu: Option<FileMenu>,
     /// The Conventional Commits helper of the commit box.
     pub(crate) conventional: Conventional,
     _subscriptions: [Subscription; 3],
@@ -179,8 +184,9 @@ impl Panel {
                         v.panel().body.update(cx, |b, cx| b.focus(window, cx));
                     }
                     InputEvent::PressEnter { .. } => commit(v, false, window, cx),
-                    // The chips and the lint line follow the message.
-                    InputEvent::Change if v.panel().conventional.enabled() => cx.notify(),
+                    // The characters left, the chips and the lint line follow
+                    // the message.
+                    InputEvent::Change => cx.notify(),
                     _ => {}
                 },
             ),
@@ -215,12 +221,14 @@ impl Panel {
             full_file: false,
             split: false,
             wrap: false,
+            sync_scroll: true,
             find: None,
             full: None,
             ignore: None,
             force_push: Armed::default(),
             push_choice: None,
             push_menu: None,
+            file_menu: None,
             conventional: Conventional::default(),
             _subscriptions: subscriptions,
         }
@@ -414,7 +422,9 @@ pub(crate) fn arm_discard<V: Staging>(
     }
 }
 
-/// Commits the staged files (or amends), then pushes when `push`.
+/// Commits the staged files (or amends), then pushes when `push`. The
+/// message comes back when no commit was created (a hook refused it, it was
+/// cancelled).
 pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut Context<V>) {
     let message = v.panel().message(cx);
     if message.is_empty() {
@@ -430,6 +440,7 @@ pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut C
         v.report("Stage files first".into(), cx);
         return;
     }
+    let typed = message.clone();
     let emoji = v
         .core()
         .project()
@@ -443,6 +454,7 @@ pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut C
         CommitMode::New
     };
     v.panel().set_message("", window, cx);
+    let (committed, outcome) = tokio::sync::oneshot::channel();
     let (label, class) = if push {
         ("Commit and push", OpClass::Network)
     } else {
@@ -453,10 +465,30 @@ pub fn commit<V: Staging>(v: &mut V, push: bool, window: &mut Window, cx: &mut C
         label.into(),
         cx,
         Box::new(move |a, p, op| {
-            a.commit(p, &CommitRequest { message, mode }, None)?;
+            let request = CommitRequest { message, mode };
+            a.commit_watched(p, &request, None, op, op.cancel())?;
+            // The view may have been closed meanwhile.
+            let _ = committed.send(());
             if push { push_current(a, p, op) } else { Ok(()) }
         }),
     );
+    cx.spawn_in(window, async move |this, cx| {
+        // Dropped unsent when the commit failed.
+        if outcome.await.is_ok() {
+            return;
+        }
+        let _ = this.update_in(cx, |v: &mut V, window, cx| {
+            let panel = v.panel();
+            // Another message was started meanwhile.
+            if !panel.message(cx).is_empty() {
+                return;
+            }
+            panel.amend = amend;
+            panel.set_message(&typed, window, cx);
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// Checks or unchecks Amend. Checking it with an empty message box fills
@@ -1369,6 +1401,7 @@ fn render_panel<V: Staging>(
         .overflow_hidden()
         .child(top)
         .child(render_files(v, cx))
+        .children(file_menu::render(v, cx))
         .into_any_element()
 }
 
@@ -1520,6 +1553,8 @@ fn file_row<V: Staging>(
     };
     let (p1, p2, p3, p4) = (path.clone(), path.clone(), path.clone(), path.clone());
     let tracked = matches!(c.state, FileState::Tracked { .. });
+    let change = c.clone();
+    let conflicted = c.state == FileState::Conflicted;
     let is_open = open.is_some_and(|(f, s)| *f == path && *s == side);
     let (action, icon) = if side == DiffSide::Staged {
         ("Unstage", IconName::Minus)
@@ -1537,9 +1572,29 @@ fn file_row<V: Staging>(
     .gap_2()
     .px_2()
     .h(row_height(cx))
-    .on_click(cx.listener(move |v: &mut V, _, window, cx| {
-        v.click_file(p1.clone(), side, window, cx);
+    .on_click(cx.listener(move |v: &mut V, e: &ClickEvent, window, cx| {
+        // Every second click of a quick series: once a file is staged or
+        // unstaged, the next one is under the mouse. Not a conflicted file:
+        // staging it marks it resolved.
+        if !conflicted && e.click_count().is_multiple_of(2) {
+            let files = vec![p1.clone()];
+            let job: Job = if side == DiffSide::Staged {
+                Box::new(move |a, p, _| a.unstage(p, &files))
+            } else {
+                Box::new(move |a, p, _| a.stage(p, &files))
+            };
+            v.run_job(action.into(), cx, job);
+        } else {
+            v.click_file(p1.clone(), side, window, cx);
+        }
     }))
+    .on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |v: &mut V, e: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            file_menu::open(v, &change, e.position, cx);
+        }),
+    )
     .child(
         div()
             .w(px(14.0))
@@ -1635,7 +1690,7 @@ fn commit_box<V: Staging>(v: &mut V, amend: bool, cx: &mut Context<V>) -> AnyEle
             }
         }))
         .child(chips)
-        .child(Input::new(&subject))
+        .child(subject_input(&subject, cx))
         .child(Textarea::new(&body))
         .children(lint)
         .child(

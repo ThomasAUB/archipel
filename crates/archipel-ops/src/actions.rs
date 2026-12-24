@@ -17,7 +17,7 @@ use archipel_model::requests::{
     PullMode, PushRequest, ResetMode, SequenceAction, StashApplyMode, StashRequest, TagRequest,
     UntrackedMode,
 };
-use archipel_model::{CancelToken, GitError, Oid, ProgressSink, RepoPath};
+use archipel_model::{CancelToken, GitError, NoProgress, Oid, ProgressSink, RepoPath};
 
 use crate::error::OpError;
 use crate::journal::{Journal, Recording};
@@ -162,6 +162,14 @@ fn check_remote_url(name: &str, url: &str) -> Result<(), OpError> {
         return Err(OpError::Refused(format!("“{url}” is not a remote URL")));
     }
     Ok(())
+}
+
+/// The ref holding the newest stash.
+pub(crate) const STASH_REF: &str = "refs/stash";
+
+/// `paths` named by the first (a renamed file's new path).
+fn named(paths: &[String]) -> &str {
+    paths.first().map_or("", String::as_str)
 }
 
 fn branch_ref(name: &str) -> String {
@@ -322,6 +330,19 @@ impl RepoActions {
         request: &CommitRequest,
         batch: Option<BatchId>,
     ) -> Result<Oid, OpError> {
+        self.commit_watched(repo, request, batch, &NoProgress, &CancelToken::new())
+    }
+
+    /// [`Self::commit`], reporting the hooks to `progress`; cancelling
+    /// stops it before the commit is created.
+    pub fn commit_watched(
+        &self,
+        repo: &RepoPath,
+        request: &CommitRequest,
+        batch: Option<BatchId>,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<Oid, OpError> {
         let kind = if request.mode == CommitMode::Amend {
             OperationKind::Amend
         } else {
@@ -329,8 +350,11 @@ impl RepoActions {
         };
         let summary = request.message.lines().next().unwrap_or_default();
         let rec = Recording::new(kind, format!("Commit “{summary}”")).in_batch(batch);
-        self.journal
-            .record(repo, rec, || self.git.commits.commit(repo, request))
+        self.journal.record(repo, rec, || {
+            self.git
+                .commits
+                .commit_watched(repo, request, progress, cancel)
+        })
     }
 
     /// Stages whole files.
@@ -837,6 +861,103 @@ impl RepoActions {
             self.journal.record(repo, rec, || Ok(()))?;
         }
         Ok(pushed)
+    }
+
+    /// Stashes the changes of `paths` only (a file, both paths of a renamed
+    /// one), staged and not, titled after the first: the rest of the
+    /// working copy, index included, is left alone.
+    pub fn stash_paths(&self, repo: &RepoPath, paths: &[String]) -> Result<(), OpError> {
+        let message = self.path_stash_message(repo, paths)?;
+        let writer = &self.git.stash_writer;
+        let oid = writer.stash_create_paths(repo, paths, None, &message)?;
+        let rec = Recording::new(OperationKind::StashPush, format!("Stash {}", named(paths)))
+            .with_stash(Some(StashRecord {
+                oid,
+                message: message.clone(),
+            }));
+        self.journal.record(repo, rec, || {
+            // Stored first: the changes are never only in the working copy
+            // being cleared.
+            writer.stash_store(repo, oid, &message)?;
+            writer.stash_clear_paths(repo, paths)
+        })
+    }
+
+    /// Moves the changes of `paths` into the stash `stash`, made on `HEAD`.
+    /// Stashes cannot be edited: a new one with the same message takes its
+    /// place, at the top of the list.
+    pub fn stash_add_paths(
+        &self,
+        repo: &RepoPath,
+        stash: Oid,
+        paths: &[String],
+    ) -> Result<(), OpError> {
+        let index = self.stash_index_of(repo, stash)?;
+        let record = self.stash_at(repo, index)?;
+        let message = record.message.clone();
+        let writer = &self.git.stash_writer;
+        let oid = writer.stash_create_paths(repo, paths, Some(stash), &message)?;
+        // What an undo puts back in the working copy.
+        let alone = self.path_stash_message(repo, paths)?;
+        let files = writer.stash_create_paths(repo, paths, None, &alone)?;
+        let rec = Recording::new(
+            OperationKind::StashAdd,
+            format!("Add {} to “{message}”", named(paths)),
+        )
+        .with_refs([STASH_REF.to_owned()])
+        .with_snapshot(files)
+        .with_stash(Some(record));
+        self.journal.record_stash(repo, rec, || {
+            writer.stash_store(repo, oid, &message)?;
+            writer.stash_clear_paths(repo, paths)?;
+            // Last: until here the former stash is still listed.
+            writer.drop_stash(repo, self.stash_index_of(repo, stash)?)?;
+            Ok(((), None))
+        })
+    }
+
+    /// Applies the changes the stash `stash` holds for `paths` only (a file,
+    /// both paths of a renamed one). A pop also takes them out of it: a new
+    /// stash of the others, with the same message, takes its place at the
+    /// top of the list, or none when it held nothing else.
+    pub fn stash_apply_paths(
+        &self,
+        repo: &RepoPath,
+        stash: Oid,
+        paths: &[String],
+        mode: StashApplyMode,
+    ) -> Result<(), OpError> {
+        let index = self.stash_index_of(repo, stash)?;
+        let record = self.stash_at(repo, index)?;
+        let message = record.message.clone();
+        let writer = &self.git.stash_writer;
+        let split = writer.stash_split_paths(repo, stash, paths, &message)?;
+        if mode == StashApplyMode::Keep {
+            return Ok(writer.stash_apply_commit(repo, split.taken)?);
+        }
+        let kind = match split.left {
+            Some(_) => OperationKind::StashTake,
+            None => OperationKind::StashPop,
+        };
+        let rec = Recording::new(kind, format!("Pop {} from “{message}”", named(paths)))
+            .with_refs([STASH_REF.to_owned()])
+            .with_stash(Some(record));
+        self.journal.record_stash(repo, rec, || {
+            // A conflict stops here, the stash untouched, as `git stash pop`.
+            writer.stash_apply_commit(repo, split.taken)?;
+            if let Some(left) = split.left {
+                writer.stash_store(repo, left, &message)?;
+            }
+            writer.drop_stash(repo, self.stash_index_of(repo, stash)?)?;
+            Ok(((), None))
+        })
+    }
+
+    /// The message of a stash of `paths`, as Git words those given a title.
+    fn path_stash_message(&self, repo: &RepoPath, paths: &[String]) -> Result<String, OpError> {
+        let head = self.git.status.summary(repo)?.head;
+        let on = head.branch().unwrap_or("(no branch)").to_owned();
+        Ok(format!("On {on}: {}", named(paths)))
     }
 
     fn stash_index_of(&self, repo: &RepoPath, oid: Oid) -> Result<u32, OpError> {

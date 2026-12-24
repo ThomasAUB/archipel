@@ -5,12 +5,13 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use archipel_model::{CancelToken, GitError, Progress, ProgressSink};
 
+use super::hooks::HookTracker;
 use crate::parse::progress::{parse_progress, split_progress_lines};
 
 /// Receives each streamed stdout record; `Break` stops the process.
@@ -52,6 +53,9 @@ pub(crate) struct Cmd<'a> {
     pub stdin: Option<Vec<u8>>,
     pub cancel: Option<&'a CancelToken>,
     pub progress: Option<&'a dyn ProgressSink>,
+    /// Told about the hooks the command runs. The timeout does not count
+    /// the time they take.
+    pub hooks: Option<&'a dyn ProgressSink>,
     /// Exit codes treated as success (default: only 0).
     pub ok_codes: &'static [i32],
 }
@@ -66,6 +70,7 @@ impl<'a> Cmd<'a> {
             stdin: None,
             cancel: None,
             progress: None,
+            hooks: None,
             ok_codes: &[0],
         }
     }
@@ -97,6 +102,11 @@ impl<'a> Cmd<'a> {
 
     pub fn progress(mut self, progress: &'a dyn ProgressSink) -> Self {
         self.progress = Some(progress);
+        self
+    }
+
+    pub fn hooks(mut self, hooks: &'a dyn ProgressSink) -> Self {
+        self.hooks = Some(hooks);
         self
     }
 
@@ -207,6 +217,14 @@ impl Runner {
     pub fn run(&self, mut cmd: Cmd<'_>) -> Result<CmdOutput, GitError> {
         let started = Instant::now();
         let display = cmd.display();
+        let watch = cmd.hooks.and_then(|sink| {
+            let tracker = HookTracker::new()?;
+            Some((sink, Arc::new(Mutex::new(tracker))))
+        });
+        if let Some((_, tracker)) = &watch {
+            let trace = lock(tracker).trace().as_os_str().to_owned();
+            cmd.env.push(("GIT_TRACE2_EVENT".into(), trace));
+        }
         let mut child = self.spawn(&mut cmd)?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -217,15 +235,36 @@ impl Runner {
         let (progress_tx, progress_rx) = mpsc::channel();
         let progress_tx = progress.is_some().then_some(progress_tx);
         let out = thread::spawn(move || read_all(stdout));
-        let err = thread::spawn(move || read_stderr(stderr, progress_tx.as_ref()));
+        let tracker = watch.as_ref().map(|(_, t)| t.clone());
+        let err =
+            thread::spawn(move || read_stderr(stderr, progress_tx.as_ref(), tracker.as_deref()));
+        // Whether a hook is running.
         let forward = || {
             if let Some(sink) = progress {
                 for p in progress_rx.try_iter() {
                     sink.report(p);
                 }
             }
+            let Some((sink, tracker)) = &watch else {
+                return false;
+            };
+            let (change, running) = {
+                let mut tracker = lock(tracker);
+                tracker.poll();
+                (tracker.take_change(), tracker.running())
+            };
+            if let Some(hooks) = change {
+                sink.report_hooks(hooks);
+            }
+            running
         };
-        let status = supervise(&mut child, cmd.cancel, timeout, &forward);
+        let stop = || {
+            let git = watch.as_ref().and_then(|(_, t)| lock(t).git_process());
+            if let Some(pid) = git {
+                stop_process(pid);
+            }
+        };
+        let status = supervise(&mut child, cmd.cancel, timeout, &forward, &stop);
         if let Err(GitError::TimedOut { .. }) = &status {
             let command_line = display.as_str();
             tracing::warn!(command = command_line, "git command timed out");
@@ -235,6 +274,9 @@ impl Runner {
             stdout: out.join().unwrap_or_default(),
             stderr: err.join().unwrap_or_default(),
         });
+        if let Some((_, tracker)) = &watch {
+            lock(tracker).end();
+        }
         forward();
         let output = result?;
         log_command(&display, started, output.code);
@@ -263,7 +305,7 @@ impl Runner {
         let mut child = self.spawn(&mut cmd)?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let err_thread = thread::spawn(move || read_stderr(stderr, None));
+        let err_thread = thread::spawn(move || read_stderr(stderr, None, None));
         let outcome = pump(stdout, delimiter, cmd.cancel, sink);
         if !matches!(outcome, Ok(ControlFlow::Continue(()))) {
             // Early stop or failure: no need to let git finish (a kill error
@@ -322,14 +364,18 @@ fn pump(
 
 /// Waits for the child, killing it on cancellation or once `timeout`
 /// passes (never without one); `tick` runs at every poll (progress
-/// forwarding).
+/// forwarding) and holds the timeout back while it returns true (a hook
+/// runs, which can take long). `before_kill` runs just before the child is
+/// killed.
 fn supervise(
     child: &mut Child,
     cancel: Option<&CancelToken>,
     timeout: Option<Duration>,
-    tick: &dyn Fn(),
+    tick: &dyn Fn() -> bool,
+    before_kill: &dyn Fn(),
 ) -> Result<Option<i32>, GitError> {
-    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+    let limit = || timeout.and_then(|t| Instant::now().checked_add(t));
+    let mut deadline = limit();
     let mut delay = Duration::from_micros(500);
     loop {
         match child.try_wait() {
@@ -337,7 +383,9 @@ fn supervise(
             Ok(None) => {}
             Err(e) => return Err(GitError::Backend(e.to_string())),
         }
-        tick();
+        if tick() {
+            deadline = limit();
+        }
         let stop = if cancel.is_some_and(CancelToken::is_cancelled) {
             Some(GitError::Cancelled)
         } else if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -348,6 +396,7 @@ fn supervise(
             None
         };
         if let Some(error) = stop {
+            before_kill();
             // Kill or wait errors mean the child already exited.
             let _ = child.kill();
             let _ = child.wait();
@@ -356,6 +405,10 @@ fn supervise(
         thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_millis(20));
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn read_all(stdout: Option<ChildStdout>) -> Vec<u8> {
@@ -370,6 +423,7 @@ fn read_all(stdout: Option<ChildStdout>) -> Vec<u8> {
 fn read_stderr(
     stderr: Option<std::process::ChildStderr>,
     progress: Option<&mpsc::Sender<Progress>>,
+    hooks: Option<&Mutex<HookTracker>>,
 ) -> String {
     let Some(mut stderr) = stderr else {
         return String::new();
@@ -382,6 +436,9 @@ fn read_stderr(
             break;
         }
         all.extend_from_slice(&chunk[..n]);
+        if let Some(hooks) = hooks {
+            lock(hooks).printed(&chunk[..n]);
+        }
         if let Some(sink) = progress {
             pending.push_str(&String::from_utf8_lossy(&chunk[..n]));
             if let Some(cut) = pending.rfind(['\r', '\n']) {
@@ -407,6 +464,26 @@ fn log_command(command_line: &str, started: Instant, code: Option<i32>) {
         "git command"
     );
 }
+
+/// Stops the Git process `pid`. On Windows the `git.exe` found in `PATH` only
+/// launches the real one, which goes on (and commits) when the launcher
+/// is killed. Its hooks are left to end: killed halfway, one could leave
+/// the worktree as it had changed it (pre-commit puts unstaged changes
+/// aside while it runs).
+#[cfg(windows)]
+fn stop_process(pid: u32) {
+    let mut kill = Command::new("taskkill");
+    kill.args(["/F", "/PID", &pid.to_string()]);
+    kill.stdin(Stdio::null());
+    hide_console(&mut kill);
+    if let Err(e) = kill.output() {
+        tracing::warn!(error = %e, "git could not be stopped");
+    }
+}
+
+/// The child is Git itself: killing it is enough.
+#[cfg(not(windows))]
+fn stop_process(_pid: u32) {}
 
 #[cfg(windows)]
 fn hide_console(cmd: &mut Command) {

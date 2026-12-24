@@ -7,8 +7,9 @@
 use std::ops::ControlFlow;
 
 use archipel_fixtures::{TestRepo, git};
-use archipel_git::GitCli;
+use archipel_git::{CliConfig, GitCli};
 use archipel_model::changes::ChangeKind;
+use archipel_model::hooks::{HookProgress, HookRun, HookState, HookStep};
 use archipel_model::ports::{
     BranchWriter, ChurnReader, CommitWriter, DiffReader, DiffSide, HistoryRewriter, IndexWriter,
     RefReader, RefWriter, RemoteOps, RemoteReader, RemoteUrlScope, RemoteWriter, RepoCreator,
@@ -20,7 +21,7 @@ use archipel_model::requests::{
     StashApplyMode, StashRequest, TagRequest, UntrackedMode,
 };
 use archipel_model::{
-    CancelToken, GitError, HeadState, NoProgress, Oid, Progress, RepoOp, RepoPath,
+    CancelToken, GitError, HeadState, NoProgress, Oid, Progress, ProgressSink, RepoOp, RepoPath,
 };
 
 fn setup() -> (TestRepo, RepoPath, GitCli) {
@@ -1194,4 +1195,322 @@ fn interactive_rebase_refuses_merges_and_nothing_to_rebase() {
     // `HEAD` itself has every commit of `HEAD`.
     let err = cli.rebase_commits(&path, "HEAD").unwrap_err().to_string();
     assert!(err.contains("nothing to rebase"), "{err}");
+}
+
+/// A repository with `a.txt`, `b.txt` and `c.txt` committed.
+fn setup_three() -> (TestRepo, RepoPath, GitCli) {
+    let (repo, path, cli) = setup();
+    repo.write("b.txt", "b\n").unwrap();
+    repo.write("c.txt", "c\n").unwrap();
+    repo.commit_all("three").unwrap();
+    (repo, path, cli)
+}
+
+fn read(repo: &TestRepo, name: &str) -> String {
+    std::fs::read_to_string(repo.path().join(name)).unwrap()
+}
+
+fn porcelain(repo: &TestRepo) -> String {
+    repo.git(&["status", "--porcelain", "--untracked-files=all"])
+        .unwrap()
+}
+
+#[test]
+fn a_path_stash_holds_that_file_only() {
+    let (repo, path, cli) = setup_three();
+    // `a.txt` staged then edited again; `b.txt` staged: it stays out.
+    repo.write("a.txt", "staged\n").unwrap();
+    repo.write("b.txt", "other\n").unwrap();
+    cli.stage(&path, &["a.txt".into(), "b.txt".into()]).unwrap();
+    repo.write("a.txt", "edited\n").unwrap();
+    let paths = ["a.txt".to_owned()];
+    let stash = cli
+        .stash_create_paths(&path, &paths, None, "On main: a.txt")
+        .unwrap();
+    // Nothing is touched until it is stored and the file cleared.
+    assert!(cli.stashes(&path).unwrap().is_empty());
+    assert_eq!(read(&repo, "a.txt"), "edited\n");
+    cli.stash_store(&path, stash, "On main: a.txt").unwrap();
+    cli.stash_clear_paths(&path, &paths).unwrap();
+    assert_eq!(porcelain(&repo).trim_end(), "M  b.txt");
+    let listed = cli.stashes(&path).unwrap();
+    assert_eq!(listed[0].title(), "a.txt");
+    assert_eq!(Some(listed[0].base), cli.resolve(&path, "HEAD").unwrap());
+    let shown = repo
+        .git(&["stash", "show", "--include-untracked", "--name-only"])
+        .unwrap();
+    assert_eq!(shown.trim(), "a.txt");
+    // Git reads it back, what was staged included.
+    cli.unstage(&path, &["b.txt".into()]).unwrap();
+    cli.discard(&path, &["b.txt".into()]).unwrap();
+    cli.stash_apply_index(&path, 0).unwrap();
+    assert_eq!(read(&repo, "a.txt"), "edited\n");
+    assert_eq!(repo.git(&["show", ":a.txt"]).unwrap().trim(), "staged");
+}
+
+#[test]
+fn path_stashes_take_new_deleted_and_renamed_files() {
+    let (repo, path, cli) = setup_three();
+    let root = repo.path().to_path_buf();
+    std::fs::create_dir_all(root.join("dir")).unwrap();
+    repo.write("dir/new [1].txt", "new\n").unwrap();
+    repo.write("dir/two.txt", "two\n").unwrap();
+    repo.write("added.txt", "added\n").unwrap();
+    cli.stage(&path, &["added.txt".into()]).unwrap();
+    std::fs::remove_file(root.join("c.txt")).unwrap();
+    repo.git(&["mv", "b.txt", "moved.txt"]).unwrap();
+    let before = porcelain(&repo);
+    let sets: [&[&str]; 4] = [
+        &["dir/"],
+        &["added.txt"],
+        &["c.txt"],
+        &["moved.txt", "b.txt"],
+    ];
+    for set in sets {
+        let paths: Vec<String> = set.iter().map(|&p| p.to_owned()).collect();
+        let onto = cli.stashes(&path).unwrap().first().map(|s| s.oid);
+        let stash = cli.stash_create_paths(&path, &paths, onto, "all").unwrap();
+        cli.stash_store(&path, stash, "all").unwrap();
+        cli.stash_clear_paths(&path, &paths).unwrap();
+    }
+    assert_eq!(porcelain(&repo), "");
+    assert_eq!(read(&repo, "b.txt"), "b\n");
+    // The last one holds them all.
+    cli.stash_apply_index(&path, 0).unwrap();
+    assert_eq!(porcelain(&repo), before);
+}
+
+#[test]
+fn path_stashes_refuse_what_would_lose_changes() {
+    let (repo, path, cli) = setup_three();
+    let a = ["a.txt".to_owned()];
+    let refused = |r: Result<Oid, GitError>, why: &str| {
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(
+        cli.stash_create_paths(&path, &a, None, "m"),
+        "nothing to stash",
+    );
+    repo.write("a.txt", "first\n").unwrap();
+    let stash = cli.stash_create_paths(&path, &a, None, "m").unwrap();
+    // The version stashed first would be lost.
+    repo.write("a.txt", "second\n").unwrap();
+    refused(
+        cli.stash_create_paths(&path, &a, Some(stash), "m"),
+        "already in this stash",
+    );
+    // Not on `HEAD` any more.
+    repo.commit_all("moved on").unwrap();
+    repo.write("b.txt", "edited\n").unwrap();
+    refused(
+        cli.stash_create_paths(&path, &["b.txt".into()], Some(stash), "m"),
+        "not made on the current commit",
+    );
+}
+
+#[test]
+fn a_stash_is_split_by_file() {
+    let (repo, path, cli) = setup_three();
+    let root = repo.path().to_path_buf();
+    repo.write("a.txt", "staged\n").unwrap();
+    cli.stage(&path, &["a.txt".into()]).unwrap();
+    repo.write("a.txt", "edited\n").unwrap();
+    repo.git(&["mv", "b.txt", "moved.txt"]).unwrap();
+    std::fs::remove_file(root.join("c.txt")).unwrap();
+    repo.write("new [1].txt", "new\n").unwrap();
+    repo.write("other.txt", "other\n").unwrap();
+    repo.git(&["stash", "push", "-q", "-u", "-m", "all"])
+        .unwrap();
+    let mut stash = cli.stashes(&path).unwrap()[0].oid;
+    let files = |oid: Oid| {
+        repo.git(&[
+            "stash",
+            "show",
+            "--include-untracked",
+            "--no-renames",
+            "--name-only",
+            &oid.to_hex(),
+        ])
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    };
+    let sets: [&[&str]; 5] = [
+        &["new [1].txt"],
+        &["a.txt"],
+        &["moved.txt", "b.txt"],
+        &["other.txt"],
+        &["c.txt"],
+    ];
+    for (i, set) in sets.iter().enumerate() {
+        let paths: Vec<String> = set.iter().map(|&p| p.to_owned()).collect();
+        let before = files(stash);
+        let split = cli.stash_split_paths(&path, stash, &paths, "all").unwrap();
+        let mut taken = files(split.taken);
+        taken.sort();
+        let mut wanted = paths.clone();
+        wanted.sort();
+        assert_eq!(taken, wanted);
+        cli.stash_apply_commit(&path, split.taken).unwrap();
+        assert_eq!(split.left.is_none(), i == sets.len() - 1);
+        if let Some(left) = split.left {
+            let rest: Vec<_> = before.into_iter().filter(|f| !paths.contains(f)).collect();
+            assert_eq!(files(left), rest);
+            let again = cli.stash_split_paths(&path, left, &paths, "all");
+            assert!(again.unwrap_err().to_string().contains("not in this stash"));
+            stash = left;
+        }
+    }
+    assert_eq!(read(&repo, "a.txt"), "edited\n");
+    assert_eq!(read(&repo, "moved.txt"), "b\n");
+    assert_eq!(read(&repo, "new [1].txt"), "new\n");
+    assert_eq!(read(&repo, "other.txt"), "other\n");
+    assert!(!root.join("b.txt").exists() && !root.join("c.txt").exists());
+}
+
+/// Writes a hook of `repo`.
+fn add_hook(repo: &TestRepo, name: &str, script: &str) {
+    let hook = repo.path().join(".git/hooks").join(name);
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Keeps every state of the hooks reported.
+#[derive(Default)]
+struct HookLog(std::sync::Mutex<Vec<HookProgress>>);
+
+impl ProgressSink for HookLog {
+    fn report(&self, _progress: Progress) {}
+    fn report_hooks(&self, hooks: HookProgress) {
+        self.0.lock().unwrap().push(hooks);
+    }
+}
+
+/// A line of the pre-commit framework, in two parts around its check.
+fn check(name: &str, then: &str, result: &str) -> String {
+    let dots = ".".repeat(79 - 6 - name.len());
+    format!("printf '{name}{dots}' >&2\n{then}\necho {result} >&2")
+}
+
+fn request(message: &str) -> CommitRequest {
+    CommitRequest {
+        message: message.into(),
+        mode: CommitMode::New,
+    }
+}
+
+#[test]
+fn hooks_are_reported_as_they_run() {
+    let (repo, path, cli) = setup();
+    add_hook(
+        &repo,
+        "pre-commit",
+        &[
+            check("first", "", "Passed"),
+            // Git run by a hook traces to the same file.
+            check("second", "git status >/dev/null; sleep 1", "Failed"),
+            "echo '- hook id: second' >&2\nexit 1".into(),
+        ]
+        .join("\n"),
+    );
+    repo.write("b.txt", "b\n").unwrap();
+    cli.stage(&path, &["b.txt".into()]).unwrap();
+    let log = HookLog::default();
+    let result = cli.commit_watched(&path, &request("b"), &log, &CancelToken::new());
+    assert!(matches!(result, Err(GitError::CommandFailed { .. })));
+    let log = log.0.into_inner().unwrap();
+    let step = |name: &str, state| HookStep {
+        name: name.into(),
+        state,
+    };
+    // Seen while it ran, not only once done.
+    assert!(
+        log.iter().any(|p| p.running()
+            && p.hooks[0].steps
+                == [
+                    step("first", HookState::Passed),
+                    step("second", HookState::Running)
+                ]),
+        "{log:?}"
+    );
+    assert_eq!(
+        log.last().unwrap(),
+        &HookProgress {
+            hooks: vec![HookRun {
+                name: "pre-commit".into(),
+                state: HookState::Failed,
+                steps: vec![
+                    step("first", HookState::Passed),
+                    step("second", HookState::Failed)
+                ],
+            }],
+            output: vec!["- hook id: second".into()],
+            ended: true,
+        }
+    );
+}
+
+#[test]
+fn a_commit_without_hooks_reports_none() {
+    let (repo, path, cli) = setup();
+    repo.write("b.txt", "b\n").unwrap();
+    cli.stage(&path, &["b.txt".into()]).unwrap();
+    let log = HookLog::default();
+    cli.commit_watched(&path, &request("b"), &log, &CancelToken::new())
+        .unwrap();
+    assert_eq!(log.0.into_inner().unwrap(), []);
+}
+
+#[test]
+fn a_long_hook_does_not_time_out() {
+    let (repo, path, _) = setup();
+    let cli = GitCli::new(CliConfig {
+        local_timeout: std::time::Duration::from_secs(2),
+        ..CliConfig::default()
+    });
+    add_hook(&repo, "pre-commit", "sleep 4");
+    repo.write("b.txt", "b\n").unwrap();
+    cli.stage(&path, &["b.txt".into()]).unwrap();
+    commit(&cli, &path, "slow").unwrap();
+}
+
+#[test]
+fn cancelling_stops_the_commit_until_it_is_created() {
+    /// Cancels as soon as a hook runs.
+    struct CancelOnHook(CancelToken);
+    impl ProgressSink for CancelOnHook {
+        fn report(&self, _progress: Progress) {}
+        fn report_hooks(&self, hooks: HookProgress) {
+            if hooks.running() {
+                self.0.cancel();
+            }
+        }
+    }
+    let (repo, path, cli) = setup();
+    let head = cli.resolve(&path, "HEAD").unwrap();
+    repo.write("b.txt", "b\n").unwrap();
+    cli.stage(&path, &["b.txt".into()]).unwrap();
+    add_hook(&repo, "pre-commit", "sleep 2");
+    let sink = CancelOnHook(CancelToken::new());
+    let result = cli.commit_watched(&path, &request("b"), &sink, &sink.0);
+    assert!(matches!(result, Err(GitError::Cancelled)), "{result:?}");
+    // Not a moment later either, once the hook has ended.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert_eq!(cli.resolve(&path, "HEAD").unwrap(), head);
+
+    // The commit exists once post-commit runs: it is told as done.
+    std::fs::remove_file(repo.path().join(".git/hooks/pre-commit")).unwrap();
+    add_hook(&repo, "post-commit", "sleep 2");
+    let sink = CancelOnHook(CancelToken::new());
+    let oid = cli
+        .commit_watched(&path, &request("b"), &sink, &sink.0)
+        .unwrap();
+    assert_ne!(Some(oid), head);
 }

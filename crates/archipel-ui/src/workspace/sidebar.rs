@@ -15,7 +15,7 @@ use gpui_kit::{
 
 use crate::forge_panel::ForgeTab;
 use crate::theme::{clean_dot, color, radius, repo_surface, row_height, text_size, ui_font};
-use crate::widgets::{button, dot, list_row, section};
+use crate::widgets::{button, collapse_button, collapsed_strip, dot, list_row, section};
 
 use super::Workspace;
 use super::dashboard::row_click;
@@ -73,9 +73,37 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Collapses the sidebar to a thin strip, or expands it back (kept with
+    /// the project).
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.core
+            .update_ui_state(|ui| ui.sidebar_collapsed = !ui.sidebar_collapsed);
+        // The search may have the keyboard, and be gone.
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The sidebar, or the thin strip expanding it back when collapsed.
+    /// Without a project it always shows: it is where one is opened.
+    pub(super) fn render_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        match self.core.ui_state() {
+            Some(ui) if ui.sidebar_collapsed => {
+                collapsed_strip("side-strip", "Show the project and its repositories", cx)
+                    .h_full()
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
+                    .into_any_element()
+            }
+            ui => self
+                .render_expanded_sidebar(ui.is_some(), window, cx)
+                .into_any_element(),
+        }
+    }
+
+    /// The sidebar at its width; `collapsible`: with its collapse button.
     #[allow(clippy::too_many_lines)] // declarative element tree
-    pub(super) fn render_sidebar(
+    fn render_expanded_sidebar(
         &mut self,
+        collapsible: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -320,13 +348,28 @@ impl Workspace {
             .child(section("REPOSITORIES", cx))
             .child(
                 div()
-                    .id("side-search")
                     .px_2()
                     .pb_1()
-                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                        this.repo_filter_key(e, window, cx);
-                    }))
-                    .child(Input::new(&self.repo_filter).cleanable(true)),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("side-search")
+                            .flex_1()
+                            .min_w_0()
+                            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                                this.repo_filter_key(e, window, cx);
+                            }))
+                            .child(Input::new(&self.repo_filter).cleanable(true)),
+                    )
+                    .when(collapsible, |d| {
+                        d.child(
+                            collapse_button("side-hide", "Collapse the project pane", cx).on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
+                            ),
+                        )
+                    }),
             )
             .child(
                 // The scrollbar hangs on this frame, not on the list: drawn

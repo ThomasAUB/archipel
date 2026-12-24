@@ -2,22 +2,49 @@
 
 use std::fmt::Write as _;
 
+use archipel_app::message::MAX_SUBJECT;
 use archipel_model::ui_state::UiState;
 use archipel_theme::ColorToken as T;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext, Bounds, ClickEvent, Context, Deferred, Div, ElementId,
-    Empty, Hsla, Modifiers, Pixels, Point, SharedString, Stateful, UniformList,
+    Empty, Entity, Hsla, Modifiers, Pixels, Point, SharedString, Stateful, UniformList,
     UniformListScrollHandle, Window, anchored, deferred, div, px, svg,
 };
 
-use crate::theme::{color, radius, text_size, ui_font};
+use crate::theme::{color, radius, repo_surface, row_height, text_size, ui_font};
 
 #[cfg(test)]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod render_tests;
+
+/// The box of a commit's subject line, ending with the characters left
+/// before [`MAX_SUBJECT`]: negative and in the warning color past it. The
+/// view must redraw when `state` changes.
+pub fn subject_input(state: &Entity<InputState>, cx: &App) -> Input {
+    let left = subject_left(&state.read(cx).value());
+    let token = if left < 0 {
+        T::StatusWarning
+    } else {
+        T::FgMuted
+    };
+    Input::new(state).suffix(
+        div()
+            .flex_none()
+            .text_xs()
+            .text_color(color(cx, token))
+            .child(left.to_string()),
+    )
+}
+
+/// How many more characters `subject` can take, as the lint counts them.
+fn subject_left(subject: &str) -> i64 {
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    count(MAX_SUBJECT) - count(subject.chars().count())
+}
 
 /// A clickable text button.
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
@@ -631,6 +658,47 @@ pub enum Pane {
 /// row must ignore the panes it does not hold.
 pub struct PaneDrag(pub Pane);
 
+/// The button collapsing a left pane to its [`collapsed_strip`].
+pub fn collapse_button(id: &'static str, tooltip: &'static str, cx: &App) -> Stateful<Div> {
+    let hover = color(cx, T::BgHover);
+    div()
+        .id(id)
+        .flex_none()
+        .px_1p5()
+        .rounded(radius(cx))
+        .border_1()
+        .border_color(color(cx, T::Border))
+        .bg(color(cx, T::BgElevated))
+        .cursor_pointer()
+        .text_sm()
+        .line_height(px(14.0))
+        .text_color(color(cx, T::FgDefault))
+        .hover(move |s| s.bg(hover))
+        .child("◂")
+        .tooltip(move |_, cx| TextTooltip::view(&[tooltip.into()], cx))
+}
+
+/// A collapsed left pane: a thin strip, to expand it on a click.
+pub fn collapsed_strip(id: &'static str, tooltip: &'static str, cx: &App) -> Stateful<Div> {
+    let hover = color(cx, T::BgHover);
+    div()
+        .id(id)
+        .w(px(22.0))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_center()
+        .bg(repo_surface(cx))
+        .border_r_1()
+        .border_color(color(cx, T::BorderSubtle))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .text_sm()
+        .text_color(color(cx, T::FgDefault))
+        .child(div().h(row_height(cx)).flex().items_center().child("▸"))
+        .tooltip(move |_, cx| TextTooltip::view(&[tooltip.into()], cx))
+}
+
 /// Narrowest a pane, or the space left beside it, gets.
 const MIN_PANE: f32 = 120.0;
 
@@ -750,6 +818,14 @@ mod tests {
     use gpui_kit::{point, size};
 
     use super::*;
+
+    #[test]
+    fn the_characters_left_go_negative() {
+        assert_eq!(subject_left(""), 72);
+        assert_eq!(subject_left("fix: é"), 66);
+        assert_eq!(subject_left(&"é".repeat(72)), 0);
+        assert_eq!(subject_left(&"a".repeat(75)), -3);
+    }
 
     #[test]
     fn list_moves_stay_inside_the_list() {

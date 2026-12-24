@@ -80,7 +80,7 @@ Example for Git access — instead of one `GitRead` / `GitWrite` pair with dozen
 | `FileHistoryReader` | `file_log` (`git log --follow`, paged), `blame` (`git blame --porcelain`, at a commit or in the working copy) | file browser's History and Blame |
 | `WorktreeFiles` | `read_file`, `write_file`, `create_file` (raw bytes, path kept inside the worktree) | diff view's file editor, adding to the `.gitignore` |
 | `RefWriter` | `checkout`, `create/rename/delete branch`, `tag`, `reset`, `update_ref` | repo actions, undo |
-| `StashWriter` | `push`, `apply`, `pop`, `drop`, `store` | repo actions, undo |
+| `StashWriter` | `push`, `apply`, `pop`, `drop`, `store`, `create_paths` / `clear_paths` (some files only, in a new stash or on top of one; plumbing in a private index), `split_paths` (a stash cut in two by file), `apply_commit` | repo actions, undo |
 | `WorktreeSnapshots` | `snapshot_worktree`, `snapshot_paths`, `restore_paths` | undo journal |
 | `RemoteOps` | `fetch`, `pull`, `push`, `clone` | batch ops |
 | `ConflictResolver` | `conflict_sides` (base / ours / theirs of the index), `resolve_conflict` (write + stage, or delete), `unresolve_conflicts` (undo, from Git's resolve-undo record) | merge view |

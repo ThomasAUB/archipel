@@ -427,6 +427,20 @@ impl Workspace {
                 Command::CategorizeByGroup(targets.clone()),
                 cx,
             ))
+            .child({
+                let targets = targets.clone();
+                let label = if n > 1 {
+                    format!("Commit on{plural}…")
+                } else {
+                    "Commit…".to_owned()
+                };
+                menu_item("menu-commit", label, false, cx).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.menu = None;
+                        this.open_commit(Some(targets.clone()), window, cx);
+                    },
+                ))
+            })
             .child(item(
                 "menu-fetch",
                 format!("Fetch{plural}"),

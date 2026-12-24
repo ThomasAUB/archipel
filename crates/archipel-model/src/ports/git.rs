@@ -369,7 +369,20 @@ pub trait StashReader: Send + Sync {
 /// Creates commits. Hooks and signing run as in the user's terminal.
 pub trait CommitWriter: Send + Sync {
     /// Commits the index (or amends `HEAD`) and returns the new commit id.
-    fn commit(&self, repo: &RepoPath, request: &CommitRequest) -> Result<Oid, GitError>;
+    /// The hooks it runs are reported to `progress`. Cancelling stops Git
+    /// before it commits; a hook already running may end on its own.
+    fn commit_watched(
+        &self,
+        repo: &RepoPath,
+        request: &CommitRequest,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<Oid, GitError>;
+
+    /// [`Self::commit_watched`] with nobody watching.
+    fn commit(&self, repo: &RepoPath, request: &CommitRequest) -> Result<Oid, GitError> {
+        self.commit_watched(repo, request, &NoProgress, &CancelToken::new())
+    }
 }
 
 /// Reads and writes files of the worktree as raw bytes (the diff view's
@@ -508,6 +521,16 @@ pub trait RefWriter: Send + Sync {
     fn reset(&self, repo: &RepoPath, target: &str, mode: ResetMode) -> Result<(), GitError>;
 }
 
+/// A stash cut in two ([`StashWriter::stash_split_paths`]), each half a
+/// stash commit made on the same commit, neither of them listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StashSplit {
+    /// The changes of the files asked for.
+    pub taken: Oid,
+    /// The other ones; `None` when there are none.
+    pub left: Option<Oid>,
+}
+
 /// Stash operations.
 pub trait StashWriter: Send + Sync {
     /// Pushes a new stash; returns `false` when there was nothing to stash.
@@ -526,6 +549,34 @@ pub trait StashWriter: Send + Sync {
     fn drop_stash(&self, repo: &RepoPath, index: u32) -> Result<(), GitError>;
     /// Stores a stash commit back into the stash list (undo of drop).
     fn stash_store(&self, repo: &RepoPath, oid: Oid, message: &str) -> Result<(), GitError>;
+    /// Makes a stash commit of the changes of `paths` only, staged and not
+    /// (untracked files and folders included), on top of what the stash
+    /// `onto` holds, if given. It is neither stored in the stash list nor
+    /// are the files changed. Refused when `onto` was not made on `HEAD` or
+    /// already holds one of the files, when a path is conflicted or a
+    /// submodule, and when nothing changed.
+    fn stash_create_paths(
+        &self,
+        repo: &RepoPath,
+        paths: &[String],
+        onto: Option<Oid>,
+        message: &str,
+    ) -> Result<Oid, GitError>;
+    /// Takes the changes of `paths` out of the index and the worktree, once
+    /// stashed: back to `HEAD`, or removed when it does not have them.
+    fn stash_clear_paths(&self, repo: &RepoPath, paths: &[String]) -> Result<(), GitError>;
+    /// Cuts the stash `stash` in two: the changes of the files `paths`, and
+    /// the others. The stash list and the worktree are left alone. Refused
+    /// when it does not hold one of the files.
+    fn stash_split_paths(
+        &self,
+        repo: &RepoPath,
+        stash: Oid,
+        paths: &[String],
+        message: &str,
+    ) -> Result<StashSplit, GitError>;
+    /// Applies a stash commit, listed or not.
+    fn stash_apply_commit(&self, repo: &RepoPath, oid: Oid) -> Result<(), GitError>;
 }
 
 /// Worktree snapshots taken before destructive operations, so undo can

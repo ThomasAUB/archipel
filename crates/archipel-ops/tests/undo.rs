@@ -925,3 +925,99 @@ fn reset_branch_to_moves_a_diverged_branch_and_undoes() {
         .map(str::to_owned);
     assert_eq!(on.as_deref(), Some("side"));
 }
+
+#[test]
+fn stashing_a_file_then_adding_another_undoes_step_by_step() {
+    let e = env();
+    e.repo.write("b.txt", "b\n").unwrap();
+    e.repo.commit_all("b").unwrap();
+    let read = |name: &str| std::fs::read_to_string(e.repo.path().join(name)).unwrap();
+    e.repo.write("a.txt", "wip a\n").unwrap();
+    e.repo.write("b.txt", "wip b\n").unwrap();
+    e.repo.write("new.txt", "new\n").unwrap();
+    e.actions.stash_paths(&e.path, &["a.txt".into()]).unwrap();
+    assert_eq!(
+        (read("a.txt"), read("b.txt")),
+        ("one\n".into(), "wip b\n".into())
+    );
+    let first = e.cli.stashes(&e.path).unwrap().remove(0);
+    assert_eq!(first.title(), "a.txt");
+
+    for file in ["b.txt", "new.txt"] {
+        let onto = e.cli.stashes(&e.path).unwrap()[0].oid;
+        e.actions
+            .stash_add_paths(&e.path, onto, &[file.into()])
+            .unwrap();
+        // It takes the place of the former one.
+        let listed = e.cli.stashes(&e.path).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].message, first.message);
+    }
+    assert!(!e.cli.summary(&e.path).unwrap().changes.is_dirty());
+
+    e.undo_last().unwrap();
+    assert_eq!(read("new.txt"), "new\n");
+    assert_eq!(read("b.txt"), "b\n");
+    e.undo_last().unwrap();
+    assert_eq!(read("b.txt"), "wip b\n");
+    let listed = e.cli.stashes(&e.path).unwrap();
+    assert_eq!((listed.len(), listed[0].oid), (1, first.oid));
+    e.undo_last().unwrap();
+    assert_eq!(read("a.txt"), "wip a\n");
+    assert!(e.cli.stashes(&e.path).unwrap().is_empty());
+}
+
+#[test]
+fn a_file_is_applied_or_popped_out_of_a_stash() {
+    let e = env();
+    e.repo.write("b.txt", "b\n").unwrap();
+    e.repo.commit_all("b").unwrap();
+    let read = |name: &str| std::fs::read_to_string(e.repo.path().join(name)).unwrap();
+    e.repo.write("a.txt", "wip a\n").unwrap();
+    e.repo.write("b.txt", "wip b\n").unwrap();
+    e.repo.git(&["stash", "push", "-q", "-m", "both"]).unwrap();
+    let first = e.cli.stashes(&e.path).unwrap().remove(0);
+    let oids = || -> Vec<_> {
+        let listed = e.cli.stashes(&e.path).unwrap();
+        listed.iter().map(|s| s.oid).collect()
+    };
+    let (a, b) = (["a.txt".to_owned()], ["b.txt".to_owned()]);
+    let take =
+        |stash, paths: &[String], mode| e.actions.stash_apply_paths(&e.path, stash, paths, mode);
+
+    // Another file staged is no obstacle, and stays staged.
+    e.repo.write("c.txt", "c\n").unwrap();
+    e.repo.git(&["add", "c.txt"]).unwrap();
+    take(first.oid, &a, StashApplyMode::Keep).unwrap();
+    assert_eq!(
+        (read("a.txt"), read("b.txt")),
+        ("wip a\n".into(), "b\n".into())
+    );
+    assert_eq!(oids(), [first.oid]);
+    let status = e.repo.git(&["status", "--porcelain"]).unwrap();
+    assert_eq!(status.trim_end().trim_start(), "M a.txt\nA  c.txt");
+
+    // Local changes in the way: refused, the stash untouched.
+    e.repo.write("b.txt", "mine\n").unwrap();
+    assert!(take(first.oid, &b, StashApplyMode::Pop).is_err());
+    assert_eq!((read("b.txt"), oids()), ("mine\n".into(), vec![first.oid]));
+    e.repo.git(&["checkout", "-q", "b.txt"]).unwrap();
+
+    take(first.oid, &b, StashApplyMode::Pop).unwrap();
+    assert_eq!(read("b.txt"), "wip b\n");
+    let left = e.cli.stashes(&e.path).unwrap().remove(0);
+    assert_eq!(left.message, first.message);
+    assert_ne!(left.oid, first.oid);
+    // The changes are kept, as when undoing a whole pop.
+    e.undo_last().unwrap();
+    assert_eq!((read("b.txt"), oids()), ("wip b\n".into(), vec![first.oid]));
+
+    // The last file: no stash is left.
+    e.repo.git(&["checkout", "-q", "a.txt", "b.txt"]).unwrap();
+    take(first.oid, &b, StashApplyMode::Pop).unwrap();
+    let last = oids()[0];
+    take(last, &a, StashApplyMode::Pop).unwrap();
+    assert_eq!(oids(), []);
+    e.undo_last().unwrap();
+    assert_eq!(oids(), [last]);
+}

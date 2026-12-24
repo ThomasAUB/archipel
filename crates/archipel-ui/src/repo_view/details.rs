@@ -14,8 +14,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, ClickEvent, ClipboardItem, Context, SharedString, anchored, deferred, div,
-    px, uniform_list,
+    Anchor, AnyElement, ClickEvent, ClipboardItem, Context, MouseButton, MouseDownEvent,
+    SharedString, anchored, deferred, div, px, uniform_list,
 };
 
 use crate::diff_view::DiffDoc;
@@ -24,6 +24,7 @@ use crate::theme::{color, mono_font, radius, row_height};
 use crate::widgets::{SHORT_OID, button, icon_text_button, list_row, scroll_list, section};
 
 use super::dialogs::NameForm;
+use super::menu::MenuTarget;
 use super::{OpenDiff, RepoView};
 
 /// Height of the commit message body in the details pane before it scrolls.
@@ -300,11 +301,7 @@ impl RepoView {
             .child(
                 div()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(format!(
-                        "stash@{{{}}}: {}",
-                        entry.index,
-                        stash_title(&entry.message)
-                    )),
+                    .child(format!("stash@{{{}}}: {}", entry.index, entry.title())),
             )
             .child(
                 div()
@@ -349,11 +346,12 @@ impl RepoView {
                     Some(OpenDiff::Commit(file, _)) => Some(*file),
                     _ => None,
                 };
+                let stash = this.stash_selected;
                 range
                     .filter(|&i| i <= doc.files.len())
                     .map(|i| {
                         let file = i.checked_sub(1);
-                        render_changed_file(&doc, file, open == Some(file), cx)
+                        render_changed_file(&doc, file, open == Some(file), stash, cx)
                     })
                     .collect()
             }),
@@ -454,15 +452,6 @@ fn copy_sha(
         .children(bubble)
 }
 
-/// Message of a stash without the `On <branch>: ` Git prefixes to the
-/// message given at push time.
-pub(super) fn stash_title(message: &str) -> &str {
-    message
-        .strip_prefix("On ")
-        .and_then(|m| m.split_once(": "))
-        .map_or(message, |(_, m)| m)
-}
-
 /// A file's path, both of them when it was renamed.
 pub(super) fn file_title(file: &FileDiff) -> String {
     match (&file.old_path, &file.new_path) {
@@ -471,15 +460,31 @@ pub(super) fn file_title(file: &FileDiff) -> String {
     }
 }
 
+/// The paths `file` changes: its own, and its former one when renamed.
+fn changed_paths(file: &FileDiff) -> Vec<String> {
+    let from = file
+        .old_path
+        .clone()
+        .filter(|old| file.kind == ChangeKind::Renamed && old != file.display_path());
+    std::iter::once(file.display_path().to_owned())
+        .chain(from)
+        .collect()
+}
+
 /// One row of the changed-files list: change kind, path, line counts;
 /// `file` `None` is the "All files" row. A click opens it in place of the
-/// graph, or, when `open` (shown), brings the graph back.
+/// graph, or, when `open` (shown), brings the graph back. A right-click on
+/// a file of the stash `stash` offers to apply or pop it alone.
 fn render_changed_file(
     doc: &Arc<DiffDoc>,
     file: Option<usize>,
     open: bool,
+    stash: Option<Oid>,
     cx: &mut Context<RepoView>,
 ) -> AnyElement {
+    let menu = stash
+        .zip(file)
+        .map(|(oid, i)| MenuTarget::StashFile(oid, changed_paths(&doc.files[i])));
     let (label, token, path, stats) = match file {
         None => {
             let (added, removed) = doc
@@ -535,6 +540,15 @@ fn render_changed_file(
             v.open_commit_file(file, cx);
         }
     }))
+    .when_some(menu, |row, menu| {
+        row.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                v.open_menu(menu.clone(), e.position, cx);
+            }),
+        )
+    })
     .child(
         div()
             .w(px(14.0))

@@ -2,3 +2,4 @@
 /target-ci
 **/*.rs.bk
 /bench-out
+/archipel.toml

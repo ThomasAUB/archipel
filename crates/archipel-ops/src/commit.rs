@@ -178,11 +178,11 @@ impl MultiCommit {
             );
             let result = self
                 .scheduler
-                .submit(spec, move |_| {
+                .submit(spec, move |ctx| {
                     if stage_all {
                         actions.stage(&path, &[".".to_owned()])?;
                     }
-                    actions.commit(&path, &request, batch)
+                    actions.commit_watched(&path, &request, batch, ctx, ctx.cancel())
                 })
                 .wait()
                 .await;

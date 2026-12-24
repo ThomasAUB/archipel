@@ -20,6 +20,7 @@ pub mod file_history;
 pub mod forecast;
 pub mod forge;
 pub mod history;
+pub mod hooks;
 pub mod ids;
 pub mod journal;
 pub mod ports;

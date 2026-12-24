@@ -1,18 +1,20 @@
 //! Writer traits implemented with the CLI (the only write path, by design).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use archipel_model::hooks::HookProgress;
 use archipel_model::ports::{
     BranchWriter, CommitWriter, HistoryRewriter, IndexWriter, MergeToolInfo, MergeToolLauncher,
     RefReader, RefWriter, RemoteOps, RemoteReader, RemoteUrlScope, RemoteWriter, RepoCreator,
-    StashWriter, TagWriter, WorktreeSnapshots,
+    StashSplit, StashWriter, TagWriter, WorktreeSnapshots,
 };
 use archipel_model::requests::{
     CheckoutTarget, CommitMode, CommitRequest, DeleteMode, FetchRequest, ForceMode, MergeMode,
     PatchDirection, PullMode, PushRequest, ResetMode, SequenceAction, StashApplyMode, StashRequest,
     TagRequest, UntrackedMode,
 };
-use archipel_model::{CancelToken, GitError, Oid, ProgressSink, RepoOp, RepoPath};
+use archipel_model::{CancelToken, GitError, Oid, Progress, ProgressSink, RepoOp, RepoPath};
 
 use super::GitCli;
 use super::runner::{Cmd, CmdKind};
@@ -108,15 +110,56 @@ impl GitCli {
     }
 }
 
+/// Forwards the hooks of a commit, noting when one shows it is created.
+struct CommitSink<'a> {
+    to: &'a dyn ProgressSink,
+    committed: AtomicBool,
+}
+
+impl ProgressSink for CommitSink<'_> {
+    fn report(&self, progress: Progress) {
+        self.to.report(progress);
+    }
+
+    fn report_hooks(&self, hooks: HookProgress) {
+        if hooks
+            .hooks
+            .iter()
+            .any(|h| matches!(h.name.as_str(), "post-commit" | "post-rewrite"))
+        {
+            self.committed.store(true, Ordering::Relaxed);
+        }
+        self.to.report_hooks(hooks);
+    }
+}
+
 impl CommitWriter for GitCli {
-    fn commit(&self, repo: &RepoPath, request: &CommitRequest) -> Result<Oid, GitError> {
+    fn commit_watched(
+        &self,
+        repo: &RepoPath,
+        request: &CommitRequest,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<Oid, GitError> {
+        let sink = CommitSink {
+            to: progress,
+            committed: AtomicBool::new(false),
+        };
         // The message goes through stdin (`-F -`) so hooks and signing run normally.
         let mut cmd = Cmd::new(repo.as_path(), CmdKind::Write, &["commit", "-F", "-"])
-            .stdin(request.message.clone());
+            .stdin(request.message.clone())
+            .cancel(cancel)
+            .hooks(&sink);
         if request.mode == CommitMode::Amend {
             cmd = cmd.arg("--amend");
         }
-        self.runner.run(cmd)?;
+        match self.runner.run(cmd) {
+            // Too late to cancel: only what runs after the commit stopped.
+            Err(GitError::Cancelled) if sink.committed.load(Ordering::Relaxed) => {}
+            result => {
+                result?;
+            }
+        }
         self.head(repo)
     }
 }
@@ -455,6 +498,35 @@ impl StashWriter for GitCli {
         self.write(repo, &["stash", "store", "-m", message, &oid.to_hex()])
             .map(drop)
     }
+
+    fn stash_create_paths(
+        &self,
+        repo: &RepoPath,
+        paths: &[String],
+        onto: Option<Oid>,
+        message: &str,
+    ) -> Result<Oid, GitError> {
+        self.create_path_stash(repo, paths, onto, message)
+    }
+
+    fn stash_clear_paths(&self, repo: &RepoPath, paths: &[String]) -> Result<(), GitError> {
+        self.clear_stashed_paths(repo, paths)
+    }
+
+    fn stash_split_paths(
+        &self,
+        repo: &RepoPath,
+        stash: Oid,
+        paths: &[String],
+        message: &str,
+    ) -> Result<StashSplit, GitError> {
+        self.split_path_stash(repo, stash, paths, message)
+    }
+
+    fn stash_apply_commit(&self, repo: &RepoPath, oid: Oid) -> Result<(), GitError> {
+        self.write(repo, &["stash", "apply", "-q", &oid.to_hex()])
+            .map(drop)
+    }
 }
 
 impl WorktreeSnapshots for GitCli {
@@ -650,7 +722,7 @@ fn fetch_updated_refs(stderr: &str) -> bool {
 }
 
 /// Paths as a NUL-separated pathspec file (`--pathspec-from-file=-`).
-fn pathspec_stdin(paths: &[String]) -> Vec<u8> {
+pub(super) fn pathspec_stdin(paths: &[String]) -> Vec<u8> {
     paths.iter().flat_map(|p| p.bytes().chain([0])).collect()
 }
 

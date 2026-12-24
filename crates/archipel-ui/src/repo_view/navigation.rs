@@ -28,7 +28,7 @@ impl RepoView {
         let doc = match file {
             None => Arc::clone(doc),
             Some(i) => match doc.files.get(i) {
-                Some(f) => Arc::new(DiffDoc::new(vec![f.clone()]).with_revs(doc.revs.clone())),
+                Some(f) => Arc::new(DiffDoc::new(vec![f.clone()]).with_revs(doc.revs_of(i))),
                 None => return,
             },
         };
@@ -470,7 +470,7 @@ impl RepoView {
     /// diff (hunks stage / unstage on the working copy).
     pub(super) fn render_open_diff(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (title, note, side, doc) = match &self.open_diff {

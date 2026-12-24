@@ -1,21 +1,25 @@
 //! The multi-repo commit panel (spec §4): repos pre-checked when they have
 //! staged changes, staged files preview, branch mismatch warning, one
 //! message (with ticket prefix), optional push, per-repo report and retry.
+//! It lists the repos the dashboard lists, in its order, following its
+//! filters and sorting while open.
 
 use std::sync::Arc;
 
 use archipel_app::App as Core;
 use archipel_app::message::{extractor_for, with_emoji, with_ticket};
-use archipel_model::RepoPath;
+use archipel_model::{RepoId, RepoPath};
 use archipel_ops::{CommitOptions, CommitPlan, Outcome};
 use archipel_theme::ColorToken as T;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, EventEmitter, SharedString, Window, div, px};
 
 use crate::theme::{color, radius};
-use crate::widgets::{ClickIf as _, SHORT_OID, button, check, check_box, primary_button, section};
+use crate::widgets::{
+    ClickIf as _, SHORT_OID, button, check, check_box, primary_button, section, subject_input,
+};
 
 /// What the panel reports to the workspace.
 pub enum CommitPanelEvent {
@@ -43,11 +47,25 @@ impl EventEmitter<CommitPanelEvent> for CommitPanel {}
 
 impl CommitPanel {
     /// Opens the panel and reads every repo of the project in the background.
-    pub fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `only`: the repos to select (those of them with staged changes), in
+    /// place of every repo with staged changes.
+    pub fn new(
+        core: Arc<Core>,
+        only: Option<Vec<RepoId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let message = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Commit message for every selected repo")
         });
         message.update(cx, |m, cx| m.focus(window, cx));
+        // The characters left follow the message.
+        cx.subscribe(&message, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let panel = Self {
             core,
             plan: None,
@@ -57,22 +75,35 @@ impl CommitPanel {
             report: Vec::new(),
             error: None,
         };
-        panel.prepare(window, cx);
+        panel.prepare(only, window, cx);
         panel
     }
 
-    fn prepare(&self, window: &mut Window, cx: &mut Context<Self>) {
-        // In a Worktree Set view, the set's worktrees (spec §10).
-        let set: Option<Vec<archipel_model::RepoId>> = self
-            .core
-            .active_set()
-            .map(|s| s.members.iter().map(|m| m.path.id()).collect());
+    /// The repos the dashboard lists, in its order: what the panel shows
+    /// and commits (a Worktree Set view lists the set's worktrees, spec §10).
+    fn dashboard_order(&self) -> Vec<RepoId> {
+        self.core
+            .visible_rows()
+            .into_iter()
+            .filter(|r| !r.context_only)
+            .map(|r| r.id)
+            .collect()
+    }
+
+    /// The plan as the dashboard lists it now.
+    fn shown_plan(&self) -> Option<CommitPlan> {
+        let order = self.dashboard_order();
+        self.plan.as_ref().map(|p| shown(p, &order))
+    }
+
+    fn prepare(&self, only: Option<Vec<RepoId>>, window: &mut Window, cx: &mut Context<Self>) {
+        // Every repo, hidden ones included: the dashboard may list them
+        // ("show hidden"), and its filters may change while the panel is open.
         let paths: Vec<RepoPath> = self
             .core
-            .rows()
+            .all_rows()
             .into_iter()
             .filter(|r| r.summary().is_some())
-            .filter(|r| set.as_ref().is_none_or(|ids| ids.contains(&r.id)))
             .map(|r| r.path)
             .collect();
         let commit = self.core.multi_commit().clone();
@@ -91,8 +122,13 @@ impl CommitPanel {
             let _ = this.update_in(cx, |p, window, cx| {
                 p.busy = false;
                 match plan {
-                    Ok(plan) => {
-                        let branch = plan
+                    Ok(mut plan) => {
+                        if let Some(only) = &only {
+                            for t in &mut plan.targets {
+                                t.selected = only.contains(&t.id) && !t.staged.is_empty();
+                            }
+                        }
+                        let branch = shown(&plan, &p.dashboard_order())
                             .targets
                             .iter()
                             .find(|t| t.selected)
@@ -123,7 +159,8 @@ impl CommitPanel {
         if self.busy {
             return;
         }
-        let Some(plan) = self.plan.clone() else {
+        // Repos the dashboard no longer lists are not committed.
+        let Some(plan) = self.shown_plan() else {
             return;
         };
         let settings = self
@@ -217,7 +254,7 @@ impl Render for CommitPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut repos = Vec::new();
         let mut mismatch = false;
-        if let Some(plan) = &self.plan {
+        if let Some(plan) = &self.shown_plan() {
             mismatch = plan.branch_mismatch();
             for (i, t) in plan.targets.iter().enumerate() {
                 let id = t.id;
@@ -330,7 +367,7 @@ impl Render for CommitPanel {
                     .overflow_y_scrollbar()
                     .children(repos),
             )
-            .child(Input::new(&self.message))
+            .child(subject_input(&self.message, cx))
             .child(
                 div()
                     .flex()
@@ -363,5 +400,49 @@ impl Render for CommitPanel {
                     .map(|e| div().text_color(color(cx, T::StatusError)).child(e)),
             )
             .children(report)
+    }
+}
+
+/// `plan` as the dashboard lists its repos: the targets in `order`, the
+/// others left out.
+fn shown(plan: &CommitPlan, order: &[RepoId]) -> CommitPlan {
+    CommitPlan {
+        targets: order
+            .iter()
+            .filter_map(|id| plan.targets.iter().find(|t| t.id == *id).cloned())
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archipel_ops::CommitTarget;
+
+    fn target(name: &str, selected: bool) -> CommitTarget {
+        let path = RepoPath::new(format!("/w/{name}"));
+        CommitTarget {
+            id: path.id(),
+            path,
+            branch: Some("develop".into()),
+            staged: Vec::new(),
+            unstaged: 0,
+            selected,
+        }
+    }
+
+    #[test]
+    fn the_panel_lists_the_repos_as_the_dashboard_does() {
+        let plan = CommitPlan {
+            targets: vec![target("a", true), target("b", true), target("c", false)],
+        };
+        let id = |i: usize| plan.targets[i].id;
+        // Sorted c, a; b filtered out.
+        let shown = shown(&plan, &[id(2), id(0)]);
+        let names: Vec<String> = shown.targets.iter().map(|t| t.path.name()).collect();
+        assert_eq!(names, ["c", "a"]);
+        // A repo the dashboard lists but the plan does not know is skipped.
+        let unknown = RepoPath::new("/w/z").id();
+        assert_eq!(super::shown(&plan, &[unknown, id(1)]).targets.len(), 1);
     }
 }

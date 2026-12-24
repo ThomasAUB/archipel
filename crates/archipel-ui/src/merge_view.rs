@@ -17,8 +17,12 @@
 //! refused while markers are left, then opens the next conflicted file;
 //! it is undoable (the conflict comes back). A file that cannot be shown
 //! as text (binary, too large) or that a side deleted is resolved whole:
-//! keep one side, or delete it. An external merge tool is picked with
+//! keep one side, or delete it. With **Sync scroll** Ours and Theirs
+//! scroll up and down together, conflict facing conflict (see
+//! [`sync_scroll`]). An external merge tool is picked with
 //! "Set merge tool…" in the action palette, in place of this view.
+
+mod sync_scroll;
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -31,6 +35,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, Position, RangeDecoration, RangeDecorationCollection,
     RangeDecorationStyle,
 };
+use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, HighlightStyle, Hsla, KeyDownEvent,
@@ -38,11 +43,14 @@ use gpui_kit::{
     StyledText, Subscription, UniformListScrollHandle, Window, div, uniform_list,
 };
 
+use crate::diff_view::text_columns;
 use crate::file_edit::{editable_text, file_bytes, language_of};
+use crate::side_scroll::{Ruler, SideScroll, hear_wheel, shifted, side_scroll};
 use crate::staging::{Staging, small};
 use crate::syntax::{self, LineHighlighter, Spans};
 use crate::theme::{color, mono_font, row_height};
-use crate::widgets::{Slot as _, button, primary_button, scroll_list};
+use crate::widgets::{Slot as _, TextTooltip, button, chip, primary_button};
+use sync_scroll::{FACING_ROW, SyncScroll};
 
 /// The merge of one conflicted file, kept in the staging panel's state.
 pub(crate) struct MergeEdit {
@@ -76,6 +84,19 @@ struct PaneRow {
     first: bool,
 }
 
+/// What the row of a side with no line in a conflict says.
+const PLACEHOLDER: &str = "no line on this side: click to remove the other side's";
+
+impl PaneRow {
+    /// The text the row shows.
+    fn shown(&self) -> &str {
+        match self.at {
+            Some((_, None)) => PLACEHOLDER,
+            _ => &self.text,
+        }
+    }
+}
+
 /// A side, line by line, its conflicting lines pickable.
 struct Pane {
     rows: Arc<Vec<PaneRow>>,
@@ -85,6 +106,9 @@ struct Pane {
     colors: Arc<OnceLock<Vec<Spans>>>,
     /// Per conflict, its first row.
     starts: Vec<usize>,
+    /// The row with the longest line: how far the text scrolls sideways.
+    widest: usize,
+    sides: SideScroll,
     scroll: UniformListScrollHandle,
 }
 
@@ -130,6 +154,8 @@ struct TextMerge {
     deleted: Option<Side>,
     ours: Pane,
     theirs: Pane,
+    /// Scrolls both panes together.
+    sync: SyncScroll,
     result: Entity<EditorState>,
     result_marks: RangeDecorationCollection,
     /// The result's text as last read.
@@ -316,6 +342,8 @@ fn build<V: Staging>(
         EditorState::new(window, cx)
             .language(language.clone())
             .line_number(true)
+            // Long lines scroll sideways, as in the sides' panes.
+            .soft_wrap(false)
             .default_value(original.clone())
     });
     let result_marks = result.update(cx, |e, cx| {
@@ -340,11 +368,14 @@ fn build<V: Staging>(
             open: true,
         })
         .collect();
+    let ours = pane(&original, &conflicts, Side::Ours);
+    let theirs = pane(&original, &conflicts, Side::Theirs);
     Loaded::Text(Box::new(TextMerge {
+        sync: sync_of(&ours, &theirs),
         has_base: conflicts.iter().any(|c| c.base.is_some()),
         labels: Labels::of(&conflicts),
-        ours: pane(&original, &conflicts, Side::Ours),
-        theirs: pane(&original, &conflicts, Side::Theirs),
+        ours,
+        theirs,
         text: original.clone(),
         left: conflicts.len(),
         chunks,
@@ -454,12 +485,36 @@ fn pane(original: &str, conflicts: &[Conflict], side: Side) -> Pane {
         placeholders(&mut rows, &mut starts, next);
         next += 1;
     }
+    let widest = (0..rows.len())
+        .max_by_key(|&i| text_columns(rows[i].shown()))
+        .unwrap_or(0);
     Pane {
+        widest,
+        sides: SideScroll::owned(),
         rows: Arc::new(rows),
         colors: Arc::default(),
         starts,
         scroll: UniformListScrollHandle::new(),
     }
+}
+
+/// What scrolls both panes together.
+fn sync_of(ours: &Pane, theirs: &Pane) -> SyncScroll {
+    let conflicts = |pane: &Pane| {
+        let mut found: Vec<_> = pane.starts.iter().map(|&start| (start, 0)).collect();
+        for (k, _) in pane.rows.iter().filter_map(|r| r.at) {
+            found[k].1 += 1;
+        }
+        found
+    };
+    SyncScroll::new(
+        conflicts(ours)
+            .into_iter()
+            .zip(conflicts(theirs))
+            .map(|(ours, theirs)| [ours, theirs]),
+        [ours.rows.len(), theirs.rows.len()],
+        [ours.scroll.clone(), theirs.scroll.clone()],
+    )
 }
 
 fn loaded_mut<V: Staging>(v: &mut V) -> Option<&mut Loaded> {
@@ -528,7 +583,7 @@ fn reveal<V: Staging>(v: &mut V, window: &mut Window, cx: &mut Context<V>) {
     for pane in [&t.ours, &t.theirs] {
         if let Some(&row) = pane.starts.get(t.current) {
             pane.scroll
-                .scroll_to_item(row.saturating_sub(3), ScrollStrategy::Top);
+                .scroll_to_item(row.saturating_sub(FACING_ROW), ScrollStrategy::Top);
         }
     }
     let line = u32::try_from(conflict::line_of(&t.text, c.range.start)).unwrap_or(u32::MAX);
@@ -948,7 +1003,7 @@ fn settle_save<V: Staging>(v: &mut V) {
 pub(crate) fn render<V: Staging>(
     v: &mut V,
     file: &str,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
     settle_save(v);
@@ -960,7 +1015,7 @@ pub(crate) fn render<V: Staging>(
         None => note("Loading the conflict…", cx).into_any_element(),
         Some(Loaded::Failed(reason)) => note(reason.clone(), cx).into_any_element(),
         Some(Loaded::Whole(_)) => render_whole(v, cx),
-        Some(Loaded::Text(_)) => render_text(v, cx),
+        Some(Loaded::Text(_)) => render_text(v, window, cx),
     };
     div()
         .id(SharedString::from(format!("merge-{file}")))
@@ -1078,10 +1133,29 @@ fn tool<V: Staging>(
         .on_click(cx.listener(move |v: &mut V, _, window, cx| f(v, window, cx)))
 }
 
+/// The toggle scrolling Ours and Theirs together (`on`) or each on its own.
+fn sync_chip<V: Staging>(on: bool, cx: &mut Context<V>) -> Stateful<Div> {
+    // The same on and off: an open tooltip outlives the click.
+    let tip = "Scroll Ours and Theirs up and down together, conflict facing conflict";
+    chip("merge-sync-scroll", "Sync scroll", on, cx)
+        .tooltip(move |_, cx| TextTooltip::view(&[tip.into()], cx))
+        .on_click(cx.listener(|v: &mut V, _, _, cx| {
+            let panel = v.panel();
+            panel.sync_scroll = !panel.sync_scroll;
+            if panel.sync_scroll
+                && let Some(t) = text_mut(v)
+            {
+                t.sync.follow(Side::Ours);
+            }
+            cx.notify();
+        }))
+}
+
 /// The conflict toolbar: where the current conflict is, moving through
 /// them, and what to resolve it with.
 #[allow(clippy::too_many_lines)] // declarative element tree
 fn render_toolbar<V: Staging>(v: &mut V, cx: &mut Context<V>) -> Div {
+    let synced = v.panel().sync_scroll;
     let Some(t) = text_mut(v) else {
         return div();
     };
@@ -1176,6 +1250,8 @@ fn render_toolbar<V: Staging>(v: &mut V, cx: &mut Context<V>) -> Div {
                         .shown_if(open > 1),
                 )
                 .child(div().w_2())
+                .child(sync_chip(synced, cx))
+                .child(div().w_2())
                 .child(div().child(position))
                 .child(
                     div()
@@ -1219,6 +1295,7 @@ fn render_pane_row<V: Staging>(
     cx: &mut Context<V>,
 ) -> AnyElement {
     let gutter = color(cx, T::BgPanel);
+    let shift = t.pane(side).sides.shift();
     let base = div()
         .id(SharedString::from(format!("merge-{side:?}-{index}")))
         .w_full()
@@ -1268,7 +1345,10 @@ fn render_pane_row<V: Staging>(
                     .text_color(color(cx, T::FgSubtle))
                     .child(number),
             )
-            .child(div().pl_2().child(text(row, cx)))
+            .child(shifted(
+                shift,
+                div().child(div().flex_none().pl_2().child(text(row, cx))),
+            ))
             .into_any_element();
     };
     let Some(chunk) = t.chunks.get(k) else {
@@ -1316,13 +1396,13 @@ fn render_pane_row<V: Staging>(
             }))
     });
     let content = match line {
-        Some(_) => div().pl_2().child(text(row, cx)).into_any_element(),
+        Some(_) => div().flex_none().pl_2().child(text(row, cx)),
         None => div()
+            .flex_none()
             .pl_2()
             .italic()
             .text_color(color(cx, T::FgSubtle))
-            .child("no line on this side: click to remove the other side's")
-            .into_any_element(),
+            .child(PLACEHOLDER),
     };
     base.bg(tint)
         .cursor_pointer()
@@ -1355,7 +1435,7 @@ fn render_pane_row<V: Staging>(
                 .text_color(color(cx, if picked { T::AccentText } else { T::FgSubtle }))
                 .child(number),
         )
-        .child(content)
+        .child(shifted(shift, div().child(content)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(
@@ -1375,8 +1455,15 @@ fn render_pane_row<V: Staging>(
         .into_any_element()
 }
 
-/// A side's pane, virtualized.
-fn render_pane<V: Staging>(side: Side, t: &TextMerge, cx: &mut Context<V>) -> AnyElement {
+/// A side's pane, virtualized; lines longer than it scroll sideways, the
+/// checkboxes and line numbers staying in place.
+fn render_pane<V: Staging>(
+    side: Side,
+    t: &TextMerge,
+    synced: bool,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> AnyElement {
     let pane = t.pane(side);
     let rows = pane.rows.clone();
     let list = uniform_list(
@@ -1391,22 +1478,60 @@ fn render_pane<V: Staging>(side: Side, t: &TextMerge, cx: &mut Context<V>) -> An
                 .collect()
         }),
     );
-    scroll_list(SharedString::from(format!("merge-scroll-{side:?}")), list)
-        .handle(&pane.scroll)
-        .into_any_element()
+    // A `scroll_list` whose scrollbar may move the other pane too.
+    let body = div()
+        .id(SharedString::from(format!("merge-scroll-{side:?}")))
+        .relative()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(list.track_scroll(&pane.scroll).flex_1())
+        .when(synced, |d| {
+            let (sync, view) = (t.sync.clone(), cx.entity_id());
+            d.child(hear_wheel(move |delta, cx| {
+                let used = delta.y.abs() >= delta.x.abs() && sync.scroll_by(side, delta.y);
+                if used {
+                    cx.notify(view);
+                }
+                used
+            }))
+        })
+        .scrollbar(&t.sync.handle(side, synced), ScrollbarAxis::Vertical)
+        .into_any_element();
+    let ruler = pane.rows.get(pane.widest).map(|row| Ruler {
+        room: div().w_full(),
+        // The checkboxes and line numbers.
+        gutter: div()
+            .flex_none()
+            .flex()
+            .child(div().w_10())
+            .child(div().w_16()),
+        text: row.shown().to_owned().into(),
+    });
+    side_scroll(
+        SharedString::from(format!("merge-sides-{side:?}")),
+        body,
+        ruler,
+        &pane.sides,
+        cx.entity_id(),
+        window,
+        cx,
+    )
 }
 
 /// The panes of both sides over the result, under the conflict toolbar.
-fn render_text<V: Staging>(v: &mut V, cx: &mut Context<V>) -> AnyElement {
+fn render_text<V: Staging>(v: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
     let toolbar = render_toolbar(v, cx);
+    let synced = v.panel().sync_scroll;
     let Some(t) = text_mut(v) else {
         return div().into_any_element();
     };
     let labels = t.labels.clone();
     let result = t.result.clone();
     let (ours, theirs) = (
-        render_pane(Side::Ours, t, cx),
-        render_pane(Side::Theirs, t, cx),
+        render_pane(Side::Ours, t, synced, window, cx),
+        render_pane(Side::Theirs, t, synced, window, cx),
     );
     let title = |title: String, hint: &'static str, cx: &App| {
         div()
@@ -1581,6 +1706,8 @@ mod tests {
             ]
         );
         assert_eq!(theirs.starts, [1, 3]);
+        // The placeholder counts for what it says.
+        assert_eq!(theirs.widest, 1);
         // Highlighting gives a row its colors, a placeholder none.
         let colors = highlight("x.rs", &theirs.rows);
         assert_eq!(colors.len(), theirs.rows.len());
